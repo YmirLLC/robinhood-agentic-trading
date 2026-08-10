@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from .fundamental import DEVELOPER_PROMPT as FUNDAMENTAL_DEVELOPER_PROMPT
-from .models import FundamentalAssessment, TechnicalAssessment
+from .models import CriticAssessment, FundamentalAssessment, TechnicalAssessment
 from .technical import DEVELOPER_PROMPT as TECHNICAL_DEVELOPER_PROMPT
+from .critic import DEVELOPER_PROMPT as CRITIC_DEVELOPER_PROMPT
 
 # Backward-compatible alias for v0.5 callers/tests.
 DEVELOPER_PROMPT = FUNDAMENTAL_DEVELOPER_PROMPT
@@ -88,6 +89,12 @@ class OpenAITechnicalProvider(_OpenAIBaseProvider):
     assessment_type = TechnicalAssessment
     developer_prompt = TECHNICAL_DEVELOPER_PROMPT
     task_label = "technical"
+
+
+class OpenAICriticProvider(_OpenAIBaseProvider):
+    assessment_type = CriticAssessment
+    developer_prompt = CRITIC_DEVELOPER_PROMPT
+    task_label = "adversarial critic"
 
 
 def _canonical_json(payload: dict[str, Any]) -> str:

@@ -10,7 +10,10 @@ from uuid import UUID, uuid4
 
 from .models import (
     BaselineProposal,
+    CriticAugmentedProposal,
     FundamentalAugmentedProposal,
+    MultiFactorProposal,
+    TechnicalAugmentedProposal,
     PerformanceReport,
     QuoteMark,
     ShadowFill,
@@ -251,7 +254,7 @@ def _mark_holdings(state: ShadowState, prices: dict[str, QuoteMark], nav: float)
 
 def rebalance_shadow_portfolio(
     state: ShadowState,
-    proposal: BaselineProposal | FundamentalAugmentedProposal,
+    proposal: BaselineProposal | FundamentalAugmentedProposal | TechnicalAugmentedProposal | MultiFactorProposal | CriticAugmentedProposal,
     prices: dict[str, QuoteMark],
     *,
     observed_at: datetime,
@@ -412,7 +415,7 @@ def rebalance_shadow_portfolio(
 
 def process_shadow_cycle(
     store: ShadowStore,
-    proposal: BaselineProposal | FundamentalAugmentedProposal,
+    proposal: BaselineProposal | FundamentalAugmentedProposal | TechnicalAugmentedProposal | MultiFactorProposal | CriticAugmentedProposal,
     prices: dict[str, QuoteMark],
     *,
     observed_at: datetime,

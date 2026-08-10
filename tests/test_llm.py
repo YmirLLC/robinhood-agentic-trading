@@ -105,3 +105,40 @@ def test_openai_technical_provider_uses_structured_output_without_tools_or_stora
     assert "technical" in kwargs["input"][1]["content"]
     assert result.input_tokens == 77
     assert result.output_tokens == 33
+
+from robinhood_agent.llm import OpenAICriticProvider
+from robinhood_agent.models import CriticAssessment
+
+
+class _CriticResponses:
+    def __init__(self): self.kwargs = None
+    def parse(self, **kwargs):
+        self.kwargs = kwargs
+        return SimpleNamespace(
+            id="resp_critic",
+            output_parsed=CriticAssessment(
+                contradiction_risk=0.2, fragility_risk=0.3, missing_evidence_risk=0.1,
+                confidence=0.7, veto_recommended=False, concerns=[], counterevidence=[],
+                missing_evidence=[], summary="limited downside concern",
+            ),
+            usage=SimpleNamespace(input_tokens=55, output_tokens=22),
+        )
+
+
+class _CriticClient:
+    def __init__(self): self.responses = _CriticResponses()
+
+
+def test_openai_critic_provider_uses_structured_output_without_tools_or_storage():
+    client = _CriticClient(); provider = OpenAICriticProvider(client=client)
+    result = provider.assess(
+        blinded_payload={"asset_id":"ANON_ASSET", "factor_context":{"combined_qtf_score": 1.0}},
+        model="gpt-test", reasoning_effort="low",
+    )
+    kwargs = client.responses.kwargs
+    assert kwargs["text_format"] is CriticAssessment
+    assert kwargs["store"] is False
+    assert "tools" not in kwargs
+    assert "critic" in kwargs["input"][1]["content"]
+    assert result.input_tokens == 55
+    assert result.output_tokens == 22

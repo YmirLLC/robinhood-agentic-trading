@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,10 +11,10 @@ import typer
 from .account import parse_accounts
 from .config import load_settings
 from .fundamental import PROMPT_VERSION as FUNDAMENTAL_PROMPT_VERSION, run_fundamental_agent
-from .llm import OpenAIFundamentalProvider, OpenAITechnicalProvider
+from .llm import OpenAICriticProvider, OpenAIFundamentalProvider, OpenAITechnicalProvider
 from .market import normalize_symbols
 from .mcp_client import RobinhoodMCPClient, _jsonable
-from .models import FundamentalAgentArtifact, TechnicalAgentArtifact, mask_identifier
+from .models import CriticAgentArtifact, FundamentalAgentArtifact, MultiFactorProposal, TechnicalAgentArtifact, mask_identifier
 from .normalization import normalize_account_data
 from .performance import build_performance_report, compare_shadow_ledgers
 from .permissions import READ_ONLY_ALLOWLIST
@@ -22,6 +24,7 @@ from .multifactor import build_qt_proposal, build_qtf_proposal
 from .quant import build_feature_artifact, build_momentum_baseline, load_snapshot, save_json_model
 from .shadow import ShadowStore, ShadowTradingError, process_shadow_cycle
 from .technical import PROMPT_VERSION as TECHNICAL_PROMPT_VERSION, run_technical_agent
+from .critic import PROMPT_VERSION as CRITIC_PROMPT_VERSION, build_qtfc_proposal, run_critic_agent
 from .snapshot import capture_snapshot
 
 app = typer.Typer(
@@ -68,7 +71,7 @@ def doctor() -> None:
     typer.echo(f"LLM provider : {settings.llm_provider}")
     typer.echo(f"LLM model    : {settings.llm_model}")
     typer.echo(f"LLM reasoning: {settings.llm_reasoning_effort}")
-    typer.echo("Execution    : DISABLED (v0.6 four-arm research + shadow only)")
+    typer.echo("Execution    : DISABLED (v0.7 critic research + shadow only)")
 
 
 @app.command("tools")
@@ -336,6 +339,37 @@ def _qtf_proposal_path(settings, proposal) -> Path:
     )
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _critic_artifact_path(settings, snapshot_id, provider: str, model: str, reasoning: str, qtf_hash: str) -> Path:
+    slug = _safe_model_slug(model)
+    return (
+        settings.critic_agent_dir
+        / f"{snapshot_id}.{provider}.{slug}.{reasoning}.{CRITIC_PROMPT_VERSION}.qtf-{qtf_hash[:12]}.json"
+    )
+
+
+def _load_critic_artifact(path: Path) -> CriticAgentArtifact:
+    return CriticAgentArtifact.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _load_qtf_proposal(path: Path) -> MultiFactorProposal:
+    return MultiFactorProposal.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _qtfc_proposal_path(settings, proposal) -> Path:
+    slug = _safe_model_slug(proposal.critic_model)
+    mr = f"{proposal.max_reduction:.3f}".replace(".", "p")
+    vt = f"{proposal.veto_threshold:.3f}".replace(".", "p")
+    return (
+        settings.proposal_dir
+        / f"{proposal.source_snapshot_id}.qtfc.{proposal.critic_provider}.{slug}."
+        f"{proposal.critic_prompt_version}.qtf-{(proposal.source_qtf_artifact_hash or 'unknown')[:12]}.mr{mr}.vt{vt}.json"
+    )
+
+
 @app.command("fundamental-agent")
 def fundamental_agent_command(
     snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
@@ -352,7 +386,7 @@ def fundamental_agent_command(
     settings = load_settings()
     if settings.llm_provider.lower() != "openai":
         typer.echo(
-            f"Unsupported v0.6 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            f"Unsupported v0.7 provider: {settings.llm_provider}. Only 'openai' is implemented.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -446,7 +480,7 @@ def technical_agent_command(
     settings = load_settings()
     if settings.llm_provider.lower() != "openai":
         typer.echo(
-            f"Unsupported v0.6 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            f"Unsupported v0.7 provider: {settings.llm_provider}. Only 'openai' is implemented.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -922,6 +956,170 @@ def qtf_shadow_cycle_command(
     typer.echo("SHADOW ONLY: QTF is deterministic after the two frozen LLM artifacts are created.")
 
 
+@app.command("critic-agent")
+def critic_agent_command(
+    qtf_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    fundamental_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    technical_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    model: str | None = typer.Option(None, "--model"),
+    reasoning: str | None = typer.Option(None, "--reasoning"),
+    force: bool = typer.Option(False, "--force", help="Overwrite the exact same critic artifact."),
+) -> None:
+    """Run a blinded adversarial critic over an already-frozen QTF proposal."""
+    settings = load_settings()
+    if settings.llm_provider.lower() != "openai":
+        typer.echo(
+            f"Unsupported v0.7 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    selected_model = model or settings.llm_model
+    selected_reasoning = reasoning or settings.llm_reasoning_effort
+    if selected_reasoning not in {"none", "low", "medium", "high", "xhigh", "max"}:
+        typer.echo("--reasoning must be one of none, low, medium, high, xhigh, max.", err=True)
+        raise typer.Exit(code=2)
+
+    qtf = _load_qtf_proposal(qtf_proposal_path)
+    fundamental = _load_fundamental_artifact(fundamental_artifact_path)
+    technical = _load_technical_artifact(technical_artifact_path)
+    qtf_hash = _sha256_file(qtf_proposal_path)
+    fundamental_hash = _sha256_file(fundamental_artifact_path)
+    technical_hash = _sha256_file(technical_artifact_path)
+    output = _critic_artifact_path(
+        settings, qtf.source_snapshot_id, settings.llm_provider.lower(), selected_model, selected_reasoning, qtf_hash
+    )
+    if output.exists() and not force:
+        typer.echo(f"Artifact already exists: {output}", err=True)
+        typer.echo("Refusing to re-query a stochastic critic. Use --force only intentionally.", err=True)
+        raise typer.Exit(code=2)
+    try:
+        critic = run_critic_agent(
+            qtf,
+            fundamental,
+            technical,
+            OpenAICriticProvider(),
+            model=selected_model,
+            reasoning_effort=selected_reasoning,
+        ).model_copy(update={
+            "source_qtf_artifact_hash": qtf_hash,
+            "source_fundamental_artifact_hash": fundamental_hash,
+            "source_technical_artifact_hash": technical_hash,
+        })
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"Critic failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    save_json_model(critic, output)
+    typer.echo(f"Agent     : critic / {critic.prompt_version}")
+    typer.echo(f"Snapshot  : {critic.source_snapshot_id}")
+    typer.echo(f"Model     : {critic.model} ({critic.reasoning_effort})")
+    typer.echo(f"Saved     : {output}")
+    typer.echo(f"Reviewed  : {len(critic.candidate_symbols)} selected QTF positions")
+    for row in critic.observations:
+        if row.assessment is None:
+            continue
+        a = row.assessment
+        effective = (a.contradiction_risk + a.fragility_risk + a.missing_evidence_risk) / 3 * a.confidence
+        typer.echo(
+            f"  {row.symbol:6} conf={a.confidence:.2f} contradiction={a.contradiction_risk:.2f} "
+            f"fragility={a.fragility_risk:.2f} missing={a.missing_evidence_risk:.2f} "
+            f"effective={effective:.2f} veto_rec={a.veto_recommended}"
+        )
+    typer.echo("RESEARCH ONLY: critic can identify downside risk but cannot add exposure or select new assets.")
+
+
+@app.command("qtfc-proposal")
+def qtfc_proposal_command(
+    qtf_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    critic_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    max_reduction: float = typer.Option(0.50, "--max-reduction", min=0.0, max=1.0),
+    veto_threshold: float = typer.Option(0.80, "--veto-threshold", min=0.0, max=1.0),
+) -> None:
+    """Apply the deterministic asymmetric critic policy to a frozen QTF proposal."""
+    settings = load_settings()
+    qtf = _load_qtf_proposal(qtf_proposal_path)
+    critic = _load_critic_artifact(critic_artifact_path)
+    try:
+        proposal = build_qtfc_proposal(
+            qtf, critic, max_reduction=max_reduction, veto_threshold=veto_threshold
+        )
+    except ValueError as exc:
+        typer.echo(f"QTFC proposal failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    output = _qtfc_proposal_path(settings, proposal)
+    save_json_model(proposal, output)
+    typer.echo(f"Proposal : QTFC / {proposal.source_snapshot_id}")
+    typer.echo(f"Critic   : {proposal.critic_provider}/{proposal.critic_model}")
+    typer.echo(f"Saved    : {output}")
+    typer.echo(
+        f"Gross    : {proposal.original_gross_exposure:.1%} -> {proposal.gross_exposure:.1%} "
+        f"| Cash: {proposal.cash_weight:.1%}"
+    )
+    for row in proposal.critic_positions:
+        typer.echo(
+            f"  #{row.rank:<2d} {row.symbol:6} {row.original_target_weight:.2%} -> "
+            f"{row.adjusted_target_weight:.2%} risk={row.effective_risk:.2f} "
+            f"mult={row.exposure_multiplier:.2f} veto={row.vetoed}"
+        )
+    typer.echo("RESEARCH ONLY: the critic policy can only reduce QTF exposure; released weight stays cash.")
+
+
+@app.command("qtfc-shadow-cycle")
+def qtfc_shadow_cycle_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    qtf_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    critic_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    name: str = typer.Option("qtfc_v1", "--name"),
+    initial_cash: float = typer.Option(100_000.0, "--initial-cash", min=1.0),
+    benchmark: str = typer.Option("SPY", "--benchmark"),
+    max_reduction: float = typer.Option(0.50, "--max-reduction", min=0.0, max=1.0),
+    veto_threshold: float = typer.Option(0.80, "--veto-threshold", min=0.0, max=1.0),
+    slippage_bps: float = typer.Option(2.0, "--slippage-bps", min=0.0),
+    fee_bps: float = typer.Option(0.0, "--fee-bps", min=0.0),
+    min_trade_notional: float = typer.Option(1.0, "--min-trade-notional", min=0.0),
+) -> None:
+    """Run one QTFC shadow rebalance from frozen QTF + critic artifacts."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    qtf = _load_qtf_proposal(qtf_proposal_path)
+    critic = _load_critic_artifact(critic_artifact_path)
+    try:
+        if str(qtf.source_snapshot_id) != str(payload.get("snapshot_id")):
+            raise ValueError("Snapshot and frozen QTF proposal IDs do not match.")
+        proposal = build_qtfc_proposal(
+            qtf, critic, max_reduction=max_reduction, veto_threshold=veto_threshold
+        )
+        features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+        prices, price_diagnostics = extract_quote_marks(payload, features)
+        store = ShadowStore(settings.shadow_dir, name)
+        entry, fills, report = process_shadow_cycle(
+            store,
+            proposal,
+            prices,
+            observed_at=_snapshot_time(payload),
+            initial_cash=initial_cash,
+            benchmark_symbol=benchmark,
+            slippage_bps=slippage_bps,
+            fee_bps=fee_bps,
+            min_trade_notional=min_trade_notional,
+        )
+    except (ValueError, ShadowTradingError) as exc:
+        typer.echo(f"QTFC shadow cycle failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    save_json_model(proposal, _qtfc_proposal_path(settings, proposal))
+    typer.echo(f"Shadow   : {name} (QTFC)")
+    typer.echo(f"Snapshot : {entry.source_snapshot_id}")
+    typer.echo(f"Critic   : {proposal.critic_model} / {proposal.critic_prompt_version}")
+    typer.echo(f"NAV      : ${entry.post_trade_nav:,.2f}")
+    typer.echo(f"Gross    : {entry.gross_exposure:.2%}")
+    typer.echo(f"Turnover : {entry.turnover:.2%} (one-way {entry.one_way_turnover:.2%})")
+    typer.echo(f"Fills    : {len(fills)}")
+    for diagnostic in price_diagnostics + proposal.diagnostics + entry.diagnostics:
+        typer.echo(f"  ! {diagnostic}")
+    if report.total_return is not None:
+        typer.echo(f"Return   : {report.total_return:+.2%}")
+    typer.echo("SHADOW ONLY: QTFC has no Robinhood write path; critic-released weight remains cash.")
+
+
 @app.command("shadow-cycle")
 def shadow_cycle_command(
     snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
@@ -1083,14 +1281,14 @@ def shadow_compare_command(
 
 @app.command("shadow-matrix")
 def shadow_matrix_command(
-    arms: str = typer.Option("momentum_v1,qf_v1,qt_v1,qtf_v1", "--arms"),
+    arms: str = typer.Option("momentum_v1,qf_v1,qt_v1,qtf_v1,qtfc_v1", "--arms"),
     allow_unpaired: bool = typer.Option(
         False,
         "--allow-unpaired",
         help="Restrict to the all-arm snapshot intersection instead of failing on missing arm observations.",
     ),
 ) -> None:
-    """Compare Q/QF/QT/QTF on the exact intersection of frozen snapshot IDs."""
+    """Compare Q/QF/QT/QTF/QTFC on the exact intersection of frozen snapshot IDs."""
     settings = load_settings()
     names = [item.strip() for item in arms.split(",") if item.strip()]
     if len(names) < 2:
@@ -1113,7 +1311,7 @@ def shadow_matrix_command(
     perfectly_paired = all(ids == id_sets[0] for ids in id_sets[1:])
     if not perfectly_paired and not allow_unpaired:
         typer.echo(
-            "Four-arm matrix failed closed: ledger snapshot-ID sets differ. "
+            "Multi-arm matrix failed closed: ledger snapshot-ID sets differ. "
             "Fix the missing arm observation, or use --allow-unpaired for an exploratory intersection report.",
             err=True,
         )

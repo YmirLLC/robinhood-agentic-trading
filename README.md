@@ -2,20 +2,24 @@
 
 Research-grade, **read-first / shadow-first** infrastructure for Robinhood Agentic Trading through Robinhood's official Trading MCP endpoint.
 
-## Current milestone — v0.6 four-arm blinded agent experiment
+## Current milestone — v0.7 asymmetric adversarial critic
 
-v0.6 preserves every v0.5 safety boundary and adds a second independent LLM evidence layer:
+v0.7 preserves the v0.6 four-arm experiment and adds a fifth treatment arm:
 
 ```text
 Q      deterministic cross-sectional momentum control
 QF     Q + blinded fundamental evidence
 QT     Q + blinded technical evidence
 QTF    Q + blinded fundamental + blinded technical evidence
+QTFC   frozen QTF + blinded adversarial critic (risk reduction only)
 ```
 
-All four arms consume the **same frozen snapshot**, use the **same candidate universe**, feed the **same local shadow broker**, and share the **same execution-cost and performance assumptions**.
+The Critic is deliberately **asymmetric**. It cannot add an asset, increase any target weight,
+reverse a position, or reallocate released exposure to another candidate. It reviews only assets
+already selected in the frozen QTF proposal. Any released weight remains cash.
 
-There is still **no Robinhood execution path**. Every proposal is `execution_intent="research_only"`; Robinhood mutation tools remain outside the application read allowlist.
+There is still **no Robinhood execution path**. Every proposal is
+`execution_intent="research_only"`; Robinhood mutation tools remain outside the application read allowlist.
 
 ## Experimental graph
 
@@ -25,25 +29,43 @@ There is still **no Robinhood execution path**. Every proposal is `execution_int
                          deterministic Q
                                 │
                  ┌──────────────┼──────────────┐
-                 │              │              │
-                 │              │              │
                  ↓              ↓              ↓
-                 Q        F candidate set   T candidate set
-                 │              │              │
-                 │        blinded F LLM   blinded T LLM
-                 │              │              │
-                 │          frozen JSON     frozen JSON
-                 │              │              │
-                 ├──────→ QF    │    QT ←──────┤
-                 │              │              │
-                 └──────────────┴──────┬───────┘
-                                      ↓
-                                     QTF
-                                      │
+                 Q        blinded F LLM   blinded T LLM
+                                │              │
+                                └──────┬───────┘
+                                       ↓
+                                      QTF
+                                       │
+                            frozen QTF proposal
+                                       │
+                              blinded Critic LLM
+                                       │
+                  deterministic adverse-risk policy
+                                       │
+                  only reduce / veto; freed weight → cash
+                                       ↓
+                                      QTFC
+                                       │
                          SAME ShadowBroker / SPY
-                                      │
-                         paired all-arm evaluation
+                                       │
+                         exact paired evaluation
 ```
+
+Critic policy:
+
+```text
+raw_adverse_risk = mean(contradiction, fragility, missing_evidence)
+effective_risk   = raw_adverse_risk * critic_confidence
+multiplier       = 1 - max_reduction * effective_risk
+
+if veto_recommended AND effective_risk >= veto_threshold:
+    multiplier = 0
+
+adjusted_weight = original_QTF_weight * multiplier
+```
+
+Primary v0.7 defaults are `max_reduction=0.50` and `veto_threshold=0.80`. These should be
+pre-declared for the primary forward arm rather than tuned after observing PnL.
 
 ## Setup
 
@@ -67,7 +89,7 @@ uv run trading-agent doctor
 Expected safety line:
 
 ```text
-Execution    : DISABLED (v0.6 four-arm research + shadow only)
+Execution    : DISABLED (v0.7 critic research + shadow only)
 ```
 
 ## 1. Capture exactly one forward snapshot per rebalance observation
@@ -253,16 +275,16 @@ Pairwise comparison remains available:
 uv run trading-agent shadow-compare --left momentum_v1 --right qf_v1
 ```
 
-v0.6 adds an exact all-arm intersection report:
+v0.6+ uses an exact all-arm intersection report; v0.7 adds QTFC to the default matrix:
 
 ```bash
 uv run trading-agent shadow-matrix \
-  --arms momentum_v1,qf_v1,qt_v1,qtf_v1
+  --arms momentum_v1,qf_v1,qt_v1,qtf_v1,qtfc_v1
 ```
 
 `shadow-matrix` is strict by default: all requested ledgers must contain the same `source_snapshot_id` set or the command fails closed. `--allow-unpaired` is available only for exploratory work; in that mode it restricts metrics to the exact all-arm intersection and prints a warning. Returns, Sharpe, drawdown, turnover, paired period-return deltas, and win rates are therefore not silently computed over mismatched observation dates.
 
-## Daily v0.6 workflow
+## Daily v0.7 workflow
 
 ```bash
 # 1. One frozen observation
@@ -285,7 +307,19 @@ uv run trading-agent qf-shadow-cycle  "$LATEST" "$F_AGENT" --name qf_v1
 uv run trading-agent qt-shadow-cycle  "$LATEST" "$T_AGENT" --name qt_v1
 uv run trading-agent qtf-shadow-cycle "$LATEST" "$F_AGENT" "$T_AGENT" --name qtf_v1
 
-# 5. Exact paired matrix
+# 5. Freeze the exact QTF proposal that the critic will review
+uv run trading-agent qtf-proposal "$LATEST" "$F_AGENT" "$T_AGENT"
+QTF_PROPOSAL=$(ls -t data/proposals/*.qtf.*.json | head -1)
+
+# 6. Frozen adversarial critic
+uv run trading-agent critic-agent "$QTF_PROPOSAL" "$F_AGENT" "$T_AGENT"
+CRITIC=$(ls -t data/agents/critic/*.json | head -1)
+
+# 7. QTFC shadow arm: critic may only reduce/veto QTF exposure
+uv run trading-agent qtfc-shadow-cycle \
+  "$LATEST" "$QTF_PROPOSAL" "$CRITIC" --name qtfc_v1
+
+# 8. Exact paired matrix
 uv run trading-agent shadow-matrix
 ```
 
@@ -298,10 +332,10 @@ The deterministic Q baseline is retained as a fixed control and anchor. T is int
 1. Robinhood mutation tools are not in `READ_ONLY_ALLOWLIST`.
 2. F and T agents have no Robinhood/MCP/web/functions/tools.
 3. All model requests use frozen data; no agent makes live tool calls.
-4. Ticker/company identity is removed before both LLM boundaries.
+4. Ticker/company identity is removed before F/T/C LLM boundaries; the critic also excludes upstream LLM-generated prose.
 5. T additionally receives no absolute price, volume, or timestamp.
 6. Missing evidence produces a deterministic neutral 0.5 vector with confidence 0.
-7. Neither LLM can output portfolio weights or order actions.
+7. No LLM can output executable order actions; F/T cannot output weights and C cannot increase or create exposure.
 8. F/T composites and QF/QT/QTF combinations are deterministic local functions.
 9. Prompt version/hash, sanitized input/hash, model, response ID, and token usage are persisted.
 10. Existing same-model artifacts are not re-queried unless `--force` is explicit.
@@ -312,6 +346,10 @@ The deterministic Q baseline is retained as a fixed control and anchor. T is int
 15. Shadow state remains single-writer under an OS file lock.
 16. QTF refuses mismatched F/T candidate sets or weights that do not sum to 1.
 17. `shadow-matrix` uses only snapshot IDs common to all arms.
+18. Critic sees no ticker/company identity and does not receive upstream LLM-generated prose.
+19. Critic reviews only positions already selected in the frozen QTF proposal.
+20. QTFC exposure for every symbol is bounded above by its original QTF target; released weight stays cash.
+21. Hard veto requires both an LLM veto recommendation and the deterministic local risk threshold.
 
 ## Repository layout
 
@@ -322,6 +360,7 @@ src/robinhood_agent/
 ├── llm.py             # tool-free OpenAI Structured Output adapters
 ├── qf.py              # deterministic Q + F
 ├── multifactor.py     # deterministic Q + T and Q + F + T
+├── critic.py          # blinded adverse-risk critic + asymmetric QTFC policy
 ├── quant.py            # point-in-time features + Q baseline
 ├── shadow.py           # shared local simulator + append-only ledger
 ├── performance.py      # shared evaluator + paired comparison
@@ -335,8 +374,8 @@ Q      deterministic momentum                         <- v0.4
 QF     + blinded fundamental LLM                      <- v0.5
 QT     + blinded dimensionless technical LLM         <- v0.6
 QTF    + independent F + T evidence                   <- v0.6
-QTFC   + adversarial critic                           <- next research layer
-QTFCM  + statistically promoted memory
+QTFC   + asymmetric adversarial critic                 <- v0.7
+QTFCM  + statistically promoted memory                 <- next research layer
 ```
 
-The next milestone should still **not** add Robinhood live execution. The natural next layer is an adversarial critic that receives frozen Q/F/T evidence and can only reduce confidence or veto a candidate, followed by a statistically gated memory system after enough forward observations exist.
+The next milestone should still **not** add Robinhood live execution. After enough paired forward observations exist, the natural next layer is statistically gated memory (QTFCM): episodic lessons may be promoted only when repeated outcomes support them, rather than allowing one losing trade to rewrite strategy beliefs.

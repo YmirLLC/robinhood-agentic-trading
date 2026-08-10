@@ -393,6 +393,86 @@ class MultiFactorProposal(BaseModel):
     diagnostics: list[str] = Field(default_factory=list)
 
 
+class CriticAssessment(BaseModel):
+    """Adversarial adverse-risk assessment; it cannot create positive exposure."""
+
+    contradiction_risk: float = Field(ge=0.0, le=1.0)
+    fragility_risk: float = Field(ge=0.0, le=1.0)
+    missing_evidence_risk: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    veto_recommended: bool
+    concerns: list[str] = Field(max_length=5)
+    counterevidence: list[str] = Field(max_length=5)
+    missing_evidence: list[str] = Field(max_length=5)
+    summary: str = Field(max_length=600)
+
+
+class CriticAgentObservation(BaseModel):
+    symbol: str
+    status: Literal["ok", "missing_data", "error"]
+    blinded_input_hash: str
+    blinded_input: dict[str, Any] = Field(default_factory=dict)
+    assessment: CriticAssessment | None = None
+    response_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    error: str | None = None
+
+
+class CriticAgentArtifact(BaseModel):
+    schema_version: Literal["0.7-critic-agent"] = "0.7-critic-agent"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    generated_at: datetime
+    provider: str
+    model: str
+    reasoning_effort: str
+    prompt_version: str
+    prompt_hash: str
+    source_qtf_schema: str
+    source_qtf_artifact_hash: str | None = None
+    source_fundamental_artifact_hash: str | None = None
+    source_technical_artifact_hash: str | None = None
+    candidate_symbols: list[str] = Field(default_factory=list)
+    observations: list[CriticAgentObservation] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class CriticAugmentedPosition(BaseModel):
+    symbol: str
+    rank: int
+    qtf_score: float
+    original_target_weight: float
+    effective_risk: float = Field(ge=0.0, le=1.0)
+    exposure_multiplier: float = Field(ge=0.0, le=1.0)
+    vetoed: bool
+    adjusted_target_weight: float = Field(ge=0.0, le=1.0)
+
+
+class CriticAugmentedProposal(BaseModel):
+    schema_version: Literal["0.7-qtfc"] = "0.7-qtfc"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    source_qtf_schema: str
+    source_critic_schema: str
+    source_qtf_artifact_hash: str | None = None
+    generated_at: datetime
+    critic_prompt_version: str
+    critic_prompt_hash: str
+    critic_provider: str
+    critic_model: str
+    llm_input_tokens: int
+    llm_output_tokens: int
+    max_reduction: float
+    veto_threshold: float
+    original_gross_exposure: float
+    gross_exposure: float
+    cash_weight: float
+    critic_positions: list[CriticAugmentedPosition] = Field(default_factory=list)
+    positions: list[BaselinePosition] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class QuoteMark(BaseModel):
     symbol: str
     as_of: datetime | None = None

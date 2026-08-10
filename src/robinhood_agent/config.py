@@ -53,6 +53,10 @@ class Settings:
     def technical_agent_dir(self) -> Path:
         return self.agent_dir / "technical"
 
+    @property
+    def critic_agent_dir(self) -> Path:
+        return self.agent_dir / "critic"
+
 
 def load_settings() -> Settings:
     data_dir = Path(os.getenv("TRADING_AGENT_DATA_DIR", "./data")).expanduser().resolve()
