@@ -1,8 +1,12 @@
 mode: shadow
-execution:
-  enabled: false
-  allow_order_tools: false
-risk:
-  options_enabled: false
-  leverage_enabled: false
-  shorts_enabled: false
+broker:
+  provider: robinhood_mcp
+  account_selection: single_agentic_or_explicit
+  execution_enabled: false
+snapshot:
+  history_days: 120
+  max_explicit_symbols: 20
+  redact_account_identifiers: true
+market_data:
+  bounds: regular
+  adjustment_type: split

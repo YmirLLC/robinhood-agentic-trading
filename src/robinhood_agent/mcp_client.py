@@ -74,6 +74,10 @@ class RobinhoodMCPClient:
             transport = streamable_http_client(
                 self.settings.robinhood_mcp_url,
                 http_client=http_client,
+                # Robinhood currently returns HTTP 400 to the optional MCP
+                # session-termination request. Closing the local transport is
+                # sufficient for this short-lived CLI, so skip remote DELETE.
+                terminate_on_close=False,
             )
             async with Client(transport) as client:
                 yield client

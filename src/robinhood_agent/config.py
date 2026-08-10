@@ -16,6 +16,7 @@ class Settings:
     oauth_scope: str | None
     oauth_store: Path
     data_dir: Path
+    account_number: str | None
 
     @property
     def snapshot_dir(self) -> Path:
@@ -39,4 +40,5 @@ def load_settings() -> Settings:
         oauth_scope=scope,
         oauth_store=oauth_store,
         data_dir=data_dir,
+        account_number=(os.getenv("TRADING_AGENT_ACCOUNT_NUMBER") or None),
     )

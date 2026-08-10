@@ -1,75 +1,140 @@
-# Robinhood Agentic Trading — v0.1
+# Robinhood Agentic Trading
 
-First commit of a research-grade Agentic Trading system. This version is **read-only by construction**: it can authenticate to Robinhood's Trading MCP, inspect the live MCP tool catalog, and persist raw account/portfolio observations as immutable JSON snapshots. It contains **no order-placement path**.
+Research-grade, **read-first** infrastructure for Robinhood Agentic Trading through the official Trading MCP endpoint.
 
-## Why this is the first commit
+The project is intentionally staged: data provenance and deterministic safety boundaries come before agent reasoning, and agent reasoning comes before execution.
 
-Before agents, prompts, backtests, memory, or execution, we need a reproducible ground-truth data plane. Every later decision should be traceable to an exact Robinhood/market snapshot.
+## Current milestone — v0.2 account-scoped data plane
 
-## Current commands
+v0.2 can:
+
+- authenticate to Robinhood Trading MCP with OAuth/PKCE;
+- introspect the live MCP tool catalog at runtime;
+- keep all mutation/order tools outside the local read-only allowlist;
+- resolve the single active `agentic_allowed=true` account, or require an explicit configured account if there is more than one;
+- capture `get_portfolio`, `get_equity_positions`, and `get_equity_orders` with the resolved account number;
+- optionally enrich up to 20 explicit equity symbols with quotes, daily split-adjusted OHLCV, fundamentals, quarterly financials, earnings, and account-specific tradability;
+- persist immutable JSON snapshots with brokerage account identifiers redacted;
+- avoid Robinhood's noisy HTTP 400 on the optional MCP remote session-termination request.
+
+**Execution is still disabled.** `review_*`, `place_*`, `cancel_*`, watchlist mutations, scanner mutations, and option exercise are not callable through the v0.2 read-only wrapper.
+
+## Setup
 
 ```bash
 uv sync --extra dev
 uv run trading-agent doctor
+```
+
+Inspect the live MCP capabilities:
+
+```bash
 uv run trading-agent tools
+```
+
+List accounts safely (terminal output masks account numbers):
+
+```bash
+uv run trading-agent accounts
+```
+
+If exactly one active account is available to this agent (`agentic_allowed=true`), it is selected automatically. If more than one is available, set the account explicitly **only in your local environment**:
+
+```bash
+export TRADING_AGENT_ACCOUNT_NUMBER='<full-local-account-number>'
+```
+
+Never commit the value.
+
+## Capture account state
+
+```bash
 uv run trading-agent snapshot
-uv run pytest
 ```
 
-`tools` and `snapshot` connect to the official Robinhood Trading MCP endpoint:
+Expected account-scoped calls:
 
 ```text
-https://agent.robinhood.com/mcp/trading
+get_accounts
+  -> choose exactly one active agentic_allowed account
+     -> get_portfolio(account_number=...)
+     -> get_equity_positions(account_number=...)
+     -> get_equity_orders(account_number=...)
+get_watchlists
+get_scans
 ```
 
-On first authentication, the MCP SDK performs OAuth discovery + authorization-code/PKCE. The CLI opens the authorization URL and asks you to paste the final redirected URL back into the terminal. OAuth tokens and client-registration state are stored locally (default `~/.config/robinhood-agentic-trading/oauth.json`) with user-only file permissions.
+The full account number is used only in memory for MCP calls. Before the JSON artifact is written, `account_number`, `rhs_account_number`, and `rhc_account_number` fields are recursively masked.
 
-> Robinhood states that opening/authenticating an Agentic account must be done on desktop. If this custom Python MCP client exposes a Robinhood-specific OAuth requirement not represented in the public docs, run `tools`, capture the exact error, and adapt the auth layer rather than falling back to unofficial Robinhood APIs.
+## Capture a small market-data slice
 
-## Snapshot behavior
+```bash
+uv run trading-agent snapshot \
+  --symbols AAPL,MSFT,NVDA,GOOGL \
+  --history-days 180
+```
 
-The snapshot command first calls MCP `list_tools()` and records the live schemas. It then attempts only a small read-only set:
-
-- `get_accounts`
-- `get_portfolio`
-- `get_equity_positions`
-- `get_equity_orders`
-- `get_watchlists`
-- `get_scans`
-
-If Robinhood says a tool requires arguments, v0.1 **does not guess them**. The observation is recorded as `skipped_required_args`, including the required fields. The next commit can add schema-aware argument resolution once we have your actual live tool catalog.
-
-Snapshots are written to:
+For explicit symbols, v0.2 additionally captures:
 
 ```text
-data/snapshots/<UTC timestamp>_<snapshot UUID>.json
+get_equity_quotes
+get_equity_fundamentals
+get_equity_historicals
+get_financials
+get_earnings_results
+get_equity_tradability
 ```
 
-Each file includes:
+Calls are batched to respect the live MCP schema limits observed for each endpoint. OHLCV defaults to daily, regular-hours, split-adjusted bars. This is the raw research data plane; feature computation will be local and deterministic in the next milestone.
 
-- snapshot UUID + UTC capture time
-- MCP endpoint
-- `access_mode = read_only`
-- full live tool catalog + input schemas
-- per-tool raw MCP responses/errors
+## Why not use Robinhood's technical-indicator tool yet?
 
-## Safety boundary
+The system should be able to reproduce every feature from the frozen OHLCV snapshot. v0.2 therefore stores raw bars and will compute momentum, volatility, moving averages, RSI, etc. locally in the next commit. Robinhood's indicator endpoint remains read-allowed for validation and future cross-checks, but it is not the source of truth for quant features.
 
-The v0.1 allowlist excludes all documented order-changing tools, including:
+## Safety invariants
 
-- `review_equity_order`
-- `place_equity_order`
-- `cancel_equity_order`
-- option order equivalents
+1. No order mutation tool is in `READ_ONLY_ALLOWLIST`.
+2. An explicitly configured account must be `agentic_allowed=true` and active.
+3. Multiple eligible Agentic accounts cause a hard selection error unless configured explicitly.
+4. Snapshot failures are fail-soft per read observation; execution does not exist.
+5. Persistent snapshots redact brokerage account identifiers.
+6. OAuth credentials are stored outside the repository.
+7. `data/snapshots/*.json` is gitignored.
 
-Later execution code should live in a separate single-writer service behind a deterministic risk engine. Research/LLM agents should never receive direct broker-write capability.
+## Repository layout
 
-## Next commit
+```text
+src/robinhood_agent/
+├── account.py       # account parsing + deterministic Agentic account selection
+├── cli.py
+├── config.py
+├── market.py        # symbol normalization/batching/time-window helpers
+├── mcp_client.py
+├── models.py
+├── oauth_store.py
+├── permissions.py
+├── redaction.py     # persistence boundary for broker identifiers
+└── snapshot.py      # one-session account + market-data capture
+```
 
-After `uv run trading-agent tools` succeeds against your account, use the resulting live schemas to implement:
+## Next milestone
 
-1. normalized `AccountState` / `PositionState`,
-2. account selection (primary vs Agentic account),
-3. universe builder,
-4. quote/OHLCV/fundamental collectors,
-5. typed `MarketSnapshot` and feature engine.
+The next commit should consume a **real v0.2 enriched snapshot** and add normalized, deterministic feature computation:
+
+```text
+raw OHLCV
+  -> return_5d / return_20d / return_60d
+  -> realized_vol_20d
+  -> SMA20 / SMA50
+  -> RSI14
+  -> volume_zscore
+
+fundamentals + financials + earnings
+  -> point-in-time fundamental feature table
+
+all features
+  -> MarketSnapshot / EquityFeatures
+  -> deterministic momentum baseline
+```
+
+No LLM is required for that milestone. We first establish a trustworthy quant baseline against which later agents can be ablated.

@@ -1,4 +1,4 @@
-"""Broker capability boundaries for v0.1.
+"""Broker capability boundaries for v0.2.
 
 Keep this module dependency-free so safety policy can be unit-tested even when
 MCP transport dependencies are unavailable.
@@ -24,6 +24,7 @@ READ_ONLY_ALLOWLIST = frozenset(
         "get_earnings_calendar",
         "get_indexes",
         "get_index_quotes",
+        "get_index_historicals",
         "get_equity_positions",
         "get_equity_tax_lots",
         "get_equity_quotes",
@@ -39,13 +40,4 @@ READ_ONLY_ALLOWLIST = frozenset(
         "get_scanner_filter_specs",
         "run_scan",
     }
-)
-
-DEFAULT_SNAPSHOT_TOOLS = (
-    "get_accounts",
-    "get_portfolio",
-    "get_equity_positions",
-    "get_equity_orders",
-    "get_watchlists",
-    "get_scans",
 )

@@ -15,4 +15,4 @@ def test_snapshot_is_read_only():
         },
     )
     assert snapshot.access_mode == "read_only"
-    assert snapshot.schema_version == "0.1"
+    assert snapshot.schema_version == "0.2"

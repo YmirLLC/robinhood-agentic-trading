@@ -1,6 +1,6 @@
 [project]
 name = "robinhood-agentic-trading"
-version = "0.1.0"
+version = "0.2.0"
 description = "Research-grade, read-first infrastructure for Robinhood Agentic Trading via MCP."
 readme = "README.md"
 requires-python = ">=3.12"
