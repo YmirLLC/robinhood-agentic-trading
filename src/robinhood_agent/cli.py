@@ -8,18 +8,20 @@ import typer
 
 from .account import parse_accounts
 from .config import load_settings
-from .fundamental import PROMPT_VERSION, run_fundamental_agent
-from .llm import OpenAIFundamentalProvider
+from .fundamental import PROMPT_VERSION as FUNDAMENTAL_PROMPT_VERSION, run_fundamental_agent
+from .llm import OpenAIFundamentalProvider, OpenAITechnicalProvider
 from .market import normalize_symbols
 from .mcp_client import RobinhoodMCPClient, _jsonable
-from .models import FundamentalAgentArtifact, mask_identifier
+from .models import FundamentalAgentArtifact, TechnicalAgentArtifact, mask_identifier
 from .normalization import normalize_account_data
 from .performance import build_performance_report, compare_shadow_ledgers
 from .permissions import READ_ONLY_ALLOWLIST
 from .pricing import extract_quote_marks
 from .qf import build_qf_proposal
+from .multifactor import build_qt_proposal, build_qtf_proposal
 from .quant import build_feature_artifact, build_momentum_baseline, load_snapshot, save_json_model
 from .shadow import ShadowStore, ShadowTradingError, process_shadow_cycle
+from .technical import PROMPT_VERSION as TECHNICAL_PROMPT_VERSION, run_technical_agent
 from .snapshot import capture_snapshot
 
 app = typer.Typer(
@@ -66,7 +68,7 @@ def doctor() -> None:
     typer.echo(f"LLM provider : {settings.llm_provider}")
     typer.echo(f"LLM model    : {settings.llm_model}")
     typer.echo(f"LLM reasoning: {settings.llm_reasoning_effort}")
-    typer.echo("Execution    : DISABLED (v0.5 research + shadow only)")
+    typer.echo("Execution    : DISABLED (v0.6 four-arm research + shadow only)")
 
 
 @app.command("tools")
@@ -279,7 +281,7 @@ def _fundamental_artifact_path(
     slug = _safe_model_slug(model)
     return (
         settings.fundamental_agent_dir
-        / f"{snapshot_id}.{provider}.{slug}.{reasoning}.{PROMPT_VERSION}.json"
+        / f"{snapshot_id}.{provider}.{slug}.{reasoning}.{FUNDAMENTAL_PROMPT_VERSION}.json"
     )
 
 
@@ -294,6 +296,43 @@ def _qf_proposal_path(settings, proposal) -> Path:
         settings.proposal_dir
         / f"{proposal.source_snapshot_id}.qf.{proposal.provider}.{slug}."
         f"{proposal.prompt_version}.fw{weight}.json"
+    )
+
+
+def _technical_artifact_path(
+    settings, snapshot_id, provider: str, model: str, reasoning: str
+) -> Path:
+    slug = _safe_model_slug(model)
+    return (
+        settings.technical_agent_dir
+        / f"{snapshot_id}.{provider}.{slug}.{reasoning}.{TECHNICAL_PROMPT_VERSION}.json"
+    )
+
+
+def _load_technical_artifact(path: Path) -> TechnicalAgentArtifact:
+    return TechnicalAgentArtifact.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _qt_proposal_path(settings, proposal) -> Path:
+    slug = _safe_model_slug(proposal.model)
+    weight = f"{proposal.technical_weight:.3f}".replace(".", "p")
+    return (
+        settings.proposal_dir
+        / f"{proposal.source_snapshot_id}.qt.{proposal.provider}.{slug}."
+        f"{proposal.prompt_version}.tw{weight}.json"
+    )
+
+
+def _qtf_proposal_path(settings, proposal) -> Path:
+    fslug = _safe_model_slug(proposal.fundamental_model)
+    tslug = _safe_model_slug(proposal.technical_model)
+    qw = f"{proposal.quant_weight:.3f}".replace(".", "p")
+    fw = f"{proposal.fundamental_weight:.3f}".replace(".", "p")
+    tw = f"{proposal.technical_weight:.3f}".replace(".", "p")
+    return (
+        settings.proposal_dir
+        / f"{proposal.source_snapshot_id}.qtf.{proposal.fundamental_provider}-{proposal.technical_provider}."
+        f"f-{fslug}.t-{tslug}.qw{qw}.fw{fw}.tw{tw}.json"
     )
 
 
@@ -313,7 +352,7 @@ def fundamental_agent_command(
     settings = load_settings()
     if settings.llm_provider.lower() != "openai":
         typer.echo(
-            f"Unsupported v0.5 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            f"Unsupported v0.6 provider: {settings.llm_provider}. Only 'openai' is implemented.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -389,6 +428,103 @@ def fundamental_agent_command(
             f"trend={row.assessment.trend_score:.2f}"
         )
     typer.echo("RESEARCH ONLY: the LLM received no ticker/name and has no broker/web/tools.")
+
+
+@app.command("technical-agent")
+def technical_agent_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    candidate_k: int = typer.Option(10, "--candidate-k", min=2),
+    model: str | None = typer.Option(None, "--model"),
+    reasoning: str | None = typer.Option(None, "--reasoning"),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite the exact same snapshot/provider/model artifact.",
+    ),
+) -> None:
+    """Run a blinded LLM agent over dimensionless frozen technical features only."""
+    settings = load_settings()
+    if settings.llm_provider.lower() != "openai":
+        typer.echo(
+            f"Unsupported v0.6 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    selected_model = model or settings.llm_model
+    selected_reasoning = reasoning or settings.llm_reasoning_effort
+    if selected_reasoning not in {"none", "low", "medium", "high", "xhigh", "max"}:
+        typer.echo("--reasoning must be one of none, low, medium, high, xhigh, max.", err=True)
+        raise typer.Exit(code=2)
+
+    payload = load_snapshot(snapshot_path)
+    features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+    excluded = _benchmark_symbols(payload)
+    try:
+        baseline = build_momentum_baseline(
+            features,
+            top_k=min(5, candidate_k),
+            target_gross_exposure=0.25,
+            max_position_weight=0.05,
+            exclude_symbols=excluded,
+        )
+    except ValueError as exc:
+        typer.echo(f"Technical agent unavailable: quant candidate set failed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    output = _technical_artifact_path(
+        settings,
+        baseline.source_snapshot_id,
+        settings.llm_provider.lower(),
+        selected_model,
+        selected_reasoning,
+    )
+    if output.exists() and not force:
+        typer.echo(f"Artifact already exists: {output}", err=True)
+        typer.echo("Refusing to re-query a stochastic model. Use --force only intentionally.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        provider = OpenAITechnicalProvider()
+        agent = run_technical_agent(
+            features,
+            baseline,
+            provider,
+            model=selected_model,
+            reasoning_effort=selected_reasoning,
+            candidate_k=candidate_k,
+        )
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"Technical agent failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    save_json_model(agent, output)
+    ok = sum(row.status == "ok" for row in agent.observations)
+    missing = sum(row.status == "missing_data" for row in agent.observations)
+    input_tokens = sum(row.input_tokens or 0 for row in agent.observations)
+    output_tokens = sum(row.output_tokens or 0 for row in agent.observations)
+
+    typer.echo(f"Agent     : technical / {agent.prompt_version}")
+    typer.echo(f"Snapshot  : {agent.source_snapshot_id}")
+    typer.echo(f"Model     : {agent.model} ({agent.reasoning_effort})")
+    typer.echo(f"Saved     : {output}")
+    typer.echo(f"Candidates: {len(agent.candidate_symbols)} | ok={ok} missing_data={missing}")
+    typer.echo(f"Tokens    : input={input_tokens} output={output_tokens}")
+    for row in agent.observations:
+        if row.assessment is None:
+            continue
+        a = row.assessment
+        typer.echo(
+            f"  {row.symbol:6} status={row.status:12} conf={a.confidence:.2f} "
+            f"trend={a.trend_strength_score:.2f} "
+            f"persist={a.momentum_consistency_score:.2f} "
+            f"part={a.participation_score:.2f} "
+            f"vol={a.volatility_quality_score:.2f} "
+            f"extend={a.extension_quality_score:.2f}"
+        )
+    typer.echo(
+        "RESEARCH ONLY: the LLM received no ticker/name/date/absolute price and has no broker/web/tools."
+    )
 
 
 @app.command("qf-proposal")
@@ -524,6 +660,266 @@ def qf_shadow_cycle_command(
     if report.total_return is not None:
         typer.echo(f"Return   : {report.total_return:+.2%}")
     typer.echo("SHADOW ONLY: the frozen LLM artifact cannot call Robinhood or any execution tool.")
+
+
+@app.command("qt-proposal")
+def qt_proposal_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    technical_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    top_k: int = typer.Option(5, "--top-k", min=1),
+    technical_weight: float = typer.Option(0.30, "--technical-weight", min=0.0, max=1.0),
+    gross_exposure: float = typer.Option(0.25, "--gross-exposure", min=0.01, max=1.0),
+    max_position_weight: float = typer.Option(0.05, "--max-position-weight", min=0.01, max=1.0),
+) -> None:
+    """Create a non-executable QT proposal from frozen quant + technical LLM evidence."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+    excluded = _benchmark_symbols(payload)
+    technical = _load_technical_artifact(technical_artifact_path)
+    try:
+        baseline = build_momentum_baseline(
+            features,
+            top_k=top_k,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+            exclude_symbols=excluded,
+        )
+        proposal = build_qt_proposal(
+            features,
+            baseline,
+            technical,
+            top_k=top_k,
+            technical_weight=technical_weight,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+        )
+    except ValueError as exc:
+        typer.echo(f"QT proposal failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    output = _qt_proposal_path(settings, proposal)
+    save_json_model(features, settings.feature_dir / f"{features.source_snapshot_id}.features.json")
+    save_json_model(proposal, output)
+    typer.echo(f"Proposal : QT / {proposal.source_snapshot_id}")
+    typer.echo(f"Agent    : {proposal.provider}/{proposal.model} {proposal.prompt_version}")
+    typer.echo(f"Saved    : {output}")
+    typer.echo(f"Formula  : {proposal.score_formula}")
+    typer.echo(f"LLM tokens: input={proposal.llm_input_tokens} output={proposal.llm_output_tokens}")
+    typer.echo(f"Gross    : {proposal.gross_exposure:.1%} | Cash: {proposal.cash_weight:.1%}")
+    for position in proposal.positions:
+        typer.echo(
+            f"  #{position.rank:<2d} {position.symbol:6} "
+            f"target={position.target_weight:.1%} qt={position.score:+.4f}"
+        )
+    typer.echo("RESEARCH ONLY: QT proposal is not an order intent.")
+
+
+@app.command("qt-shadow-cycle")
+def qt_shadow_cycle_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    technical_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    name: str = typer.Option("qt_v1", "--name"),
+    initial_cash: float = typer.Option(100_000.0, "--initial-cash", min=1.0),
+    benchmark: str = typer.Option("SPY", "--benchmark"),
+    top_k: int = typer.Option(5, "--top-k", min=1),
+    technical_weight: float = typer.Option(0.30, "--technical-weight", min=0.0, max=1.0),
+    gross_exposure: float = typer.Option(0.25, "--gross-exposure", min=0.01, max=1.0),
+    max_position_weight: float = typer.Option(0.05, "--max-position-weight", min=0.01, max=1.0),
+    slippage_bps: float = typer.Option(2.0, "--slippage-bps", min=0.0),
+    fee_bps: float = typer.Option(0.0, "--fee-bps", min=0.0),
+    min_trade_notional: float = typer.Option(1.0, "--min-trade-notional", min=0.0),
+) -> None:
+    """Run one QT shadow rebalance using a previously frozen technical artifact."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+    excluded = _benchmark_symbols(payload) | {benchmark.strip().upper()}
+    technical = _load_technical_artifact(technical_artifact_path)
+    try:
+        baseline = build_momentum_baseline(
+            features,
+            top_k=top_k,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+            exclude_symbols=excluded,
+        )
+        proposal = build_qt_proposal(
+            features,
+            baseline,
+            technical,
+            top_k=top_k,
+            technical_weight=technical_weight,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+        )
+        prices, price_diagnostics = extract_quote_marks(payload, features)
+        store = ShadowStore(settings.shadow_dir, name)
+        entry, fills, report = process_shadow_cycle(
+            store,
+            proposal,
+            prices,
+            observed_at=_snapshot_time(payload),
+            initial_cash=initial_cash,
+            benchmark_symbol=benchmark,
+            slippage_bps=slippage_bps,
+            fee_bps=fee_bps,
+            min_trade_notional=min_trade_notional,
+        )
+    except (ValueError, ShadowTradingError) as exc:
+        typer.echo(f"QT shadow cycle failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    save_json_model(features, settings.feature_dir / f"{features.source_snapshot_id}.features.json")
+    save_json_model(proposal, _qt_proposal_path(settings, proposal))
+    typer.echo(f"Shadow   : {name} (QT)")
+    typer.echo(f"Snapshot : {entry.source_snapshot_id}")
+    typer.echo(f"Model    : {proposal.model} / {proposal.prompt_version}")
+    typer.echo(f"NAV      : ${entry.post_trade_nav:,.2f}")
+    typer.echo(f"Turnover : {entry.turnover:.2%} (one-way {entry.one_way_turnover:.2%})")
+    typer.echo(f"Fills    : {len(fills)}")
+    for diagnostic in price_diagnostics + proposal.diagnostics + entry.diagnostics:
+        typer.echo(f"  ! {diagnostic}")
+    if report.total_return is not None:
+        typer.echo(f"Return   : {report.total_return:+.2%}")
+    typer.echo("SHADOW ONLY: the frozen technical LLM artifact cannot call Robinhood or tools.")
+
+
+@app.command("qtf-proposal")
+def qtf_proposal_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    fundamental_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    technical_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    top_k: int = typer.Option(5, "--top-k", min=1),
+    quant_weight: float = typer.Option(0.50, "--quant-weight", min=0.0, max=1.0),
+    fundamental_weight: float = typer.Option(0.25, "--fundamental-weight", min=0.0, max=1.0),
+    technical_weight: float = typer.Option(0.25, "--technical-weight", min=0.0, max=1.0),
+    gross_exposure: float = typer.Option(0.25, "--gross-exposure", min=0.01, max=1.0),
+    max_position_weight: float = typer.Option(0.05, "--max-position-weight", min=0.01, max=1.0),
+) -> None:
+    """Create a non-executable QTF proposal from frozen Q, F, and T artifacts."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+    excluded = _benchmark_symbols(payload)
+    fundamental = _load_fundamental_artifact(fundamental_artifact_path)
+    technical = _load_technical_artifact(technical_artifact_path)
+    try:
+        baseline = build_momentum_baseline(
+            features,
+            top_k=top_k,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+            exclude_symbols=excluded,
+        )
+        proposal = build_qtf_proposal(
+            features,
+            baseline,
+            fundamental,
+            technical,
+            top_k=top_k,
+            quant_weight=quant_weight,
+            fundamental_weight=fundamental_weight,
+            technical_weight=technical_weight,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+        )
+    except ValueError as exc:
+        typer.echo(f"QTF proposal failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    output = _qtf_proposal_path(settings, proposal)
+    save_json_model(features, settings.feature_dir / f"{features.source_snapshot_id}.features.json")
+    save_json_model(proposal, output)
+    typer.echo(f"Proposal : QTF / {proposal.source_snapshot_id}")
+    typer.echo(f"Saved    : {output}")
+    typer.echo(f"Formula  : {proposal.score_formula}")
+    typer.echo(f"LLM tokens: input={proposal.llm_input_tokens} output={proposal.llm_output_tokens}")
+    typer.echo(f"Gross    : {proposal.gross_exposure:.1%} | Cash: {proposal.cash_weight:.1%}")
+    for position in proposal.positions:
+        typer.echo(
+            f"  #{position.rank:<2d} {position.symbol:6} "
+            f"target={position.target_weight:.1%} qtf={position.score:+.4f}"
+        )
+    typer.echo("RESEARCH ONLY: QTF proposal is not an order intent.")
+
+
+@app.command("qtf-shadow-cycle")
+def qtf_shadow_cycle_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    fundamental_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    technical_artifact_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    name: str = typer.Option("qtf_v1", "--name"),
+    initial_cash: float = typer.Option(100_000.0, "--initial-cash", min=1.0),
+    benchmark: str = typer.Option("SPY", "--benchmark"),
+    top_k: int = typer.Option(5, "--top-k", min=1),
+    quant_weight: float = typer.Option(0.50, "--quant-weight", min=0.0, max=1.0),
+    fundamental_weight: float = typer.Option(0.25, "--fundamental-weight", min=0.0, max=1.0),
+    technical_weight: float = typer.Option(0.25, "--technical-weight", min=0.0, max=1.0),
+    gross_exposure: float = typer.Option(0.25, "--gross-exposure", min=0.01, max=1.0),
+    max_position_weight: float = typer.Option(0.05, "--max-position-weight", min=0.01, max=1.0),
+    slippage_bps: float = typer.Option(2.0, "--slippage-bps", min=0.0),
+    fee_bps: float = typer.Option(0.0, "--fee-bps", min=0.0),
+    min_trade_notional: float = typer.Option(1.0, "--min-trade-notional", min=0.0),
+) -> None:
+    """Run one QTF shadow rebalance using frozen F and T agent artifacts."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+    excluded = _benchmark_symbols(payload) | {benchmark.strip().upper()}
+    fundamental = _load_fundamental_artifact(fundamental_artifact_path)
+    technical = _load_technical_artifact(technical_artifact_path)
+    try:
+        baseline = build_momentum_baseline(
+            features,
+            top_k=top_k,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+            exclude_symbols=excluded,
+        )
+        proposal = build_qtf_proposal(
+            features,
+            baseline,
+            fundamental,
+            technical,
+            top_k=top_k,
+            quant_weight=quant_weight,
+            fundamental_weight=fundamental_weight,
+            technical_weight=technical_weight,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+        )
+        prices, price_diagnostics = extract_quote_marks(payload, features)
+        store = ShadowStore(settings.shadow_dir, name)
+        entry, fills, report = process_shadow_cycle(
+            store,
+            proposal,
+            prices,
+            observed_at=_snapshot_time(payload),
+            initial_cash=initial_cash,
+            benchmark_symbol=benchmark,
+            slippage_bps=slippage_bps,
+            fee_bps=fee_bps,
+            min_trade_notional=min_trade_notional,
+        )
+    except (ValueError, ShadowTradingError) as exc:
+        typer.echo(f"QTF shadow cycle failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    save_json_model(features, settings.feature_dir / f"{features.source_snapshot_id}.features.json")
+    save_json_model(proposal, _qtf_proposal_path(settings, proposal))
+    typer.echo(f"Shadow   : {name} (QTF)")
+    typer.echo(f"Snapshot : {entry.source_snapshot_id}")
+    typer.echo(f"F model  : {proposal.fundamental_model}")
+    typer.echo(f"T model  : {proposal.technical_model}")
+    typer.echo(f"NAV      : ${entry.post_trade_nav:,.2f}")
+    typer.echo(f"Turnover : {entry.turnover:.2%} (one-way {entry.one_way_turnover:.2%})")
+    typer.echo(f"Fills    : {len(fills)}")
+    for diagnostic in price_diagnostics + proposal.diagnostics + entry.diagnostics:
+        typer.echo(f"  ! {diagnostic}")
+    if report.total_return is not None:
+        typer.echo(f"Return   : {report.total_return:+.2%}")
+    typer.echo("SHADOW ONLY: QTF is deterministic after the two frozen LLM artifacts are created.")
 
 
 @app.command("shadow-cycle")
@@ -683,6 +1079,83 @@ def shadow_compare_command(
         typer.echo(f"{right} period win rate: {report.right_period_win_rate:.1%}")
     for item in report.diagnostics:
         typer.echo(f"  ! {item}")
+
+
+@app.command("shadow-matrix")
+def shadow_matrix_command(
+    arms: str = typer.Option("momentum_v1,qf_v1,qt_v1,qtf_v1", "--arms"),
+    allow_unpaired: bool = typer.Option(
+        False,
+        "--allow-unpaired",
+        help="Restrict to the all-arm snapshot intersection instead of failing on missing arm observations.",
+    ),
+) -> None:
+    """Compare Q/QF/QT/QTF on the exact intersection of frozen snapshot IDs."""
+    settings = load_settings()
+    names = [item.strip() for item in arms.split(",") if item.strip()]
+    if len(names) < 2:
+        typer.echo("--arms must contain at least two comma-separated shadow portfolio names.", err=True)
+        raise typer.Exit(code=2)
+
+    ledgers = {}
+    try:
+        for name in names:
+            ledgers[name] = ShadowStore(settings.shadow_dir, name).load_ledger()
+    except ShadowTradingError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+
+    id_sets = [{entry.source_snapshot_id for entry in ledgers[name]} for name in names]
+    common = set.intersection(*id_sets) if id_sets else set()
+    if not common:
+        typer.echo("No snapshot IDs are common to every requested arm.", err=True)
+        raise typer.Exit(code=2)
+    perfectly_paired = all(ids == id_sets[0] for ids in id_sets[1:])
+    if not perfectly_paired and not allow_unpaired:
+        typer.echo(
+            "Four-arm matrix failed closed: ledger snapshot-ID sets differ. "
+            "Fix the missing arm observation, or use --allow-unpaired for an exploratory intersection report.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    aligned = {
+        name: [entry for entry in ledgers[name] if entry.source_snapshot_id in common]
+        for name in names
+    }
+    typer.echo(f"Matrix      : {', '.join(names)}")
+    typer.echo(f"Common snaps: {len(common)}")
+    if not perfectly_paired:
+        typer.echo("  ! Exploratory mode: metrics are restricted to the exact all-arm snapshot intersection.")
+
+    reports = {name: build_performance_report(name, aligned[name]) for name in names}
+    typer.echo("Arm metrics:")
+    for name in names:
+        report = reports[name]
+        total = "N/A" if report.total_return is None else f"{report.total_return:+.2%}"
+        sharpe = "N/A" if report.sharpe is None else f"{report.sharpe:.3f}"
+        drawdown = "N/A" if report.max_drawdown is None else f"{report.max_drawdown:.2%}"
+        typer.echo(
+            f"  {name:12} return={total:>8} sharpe={sharpe:>7} "
+            f"maxDD={drawdown:>8} turnover={report.total_turnover:.2%}"
+        )
+
+    control = names[0]
+    typer.echo(f"Paired deltas vs control ({control}):")
+    for name in names[1:]:
+        report = compare_shadow_ledgers(control, aligned[control], name, aligned[name])
+        dret = "N/A" if report.delta_total_return is None else f"{report.delta_total_return:+.2%}"
+        dsh = "N/A" if report.delta_sharpe is None else f"{report.delta_sharpe:+.3f}"
+        mean = (
+            "N/A"
+            if report.mean_paired_period_return_delta is None
+            else f"{report.mean_paired_period_return_delta:+.4%}"
+        )
+        win = "N/A" if report.right_period_win_rate is None else f"{report.right_period_win_rate:.1%}"
+        typer.echo(
+            f"  {name:12} Δreturn={dret:>8} ΔSharpe={dsh:>7} "
+            f"mean-period-Δ={mean:>9} win={win:>6}"
+        )
 
 
 @app.command("shadow-state")

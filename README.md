@@ -2,44 +2,53 @@
 
 Research-grade, **read-first / shadow-first** infrastructure for Robinhood Agentic Trading through Robinhood's official Trading MCP endpoint.
 
-The project is intentionally staged:
+## Current milestone — v0.6 four-arm blinded agent experiment
+
+v0.6 preserves every v0.5 safety boundary and adds a second independent LLM evidence layer:
 
 ```text
-frozen broker/market data
-  -> deterministic features
-     -> deterministic Q momentum baseline
-        -> blinded Fundamental LLM evidence
-           -> deterministic QF re-ranking
-              -> SAME local shadow fills + NAV ledger
-                 -> forward Q vs QF evaluation
-                    -> later: critic / memory
-                       -> much later: constrained live execution
+Q      deterministic cross-sectional momentum control
+QF     Q + blinded fundamental evidence
+QT     Q + blinded technical evidence
+QTF    Q + blinded fundamental + blinded technical evidence
 ```
 
-## Current milestone — v0.5 first blinded LLM research agent
+All four arms consume the **same frozen snapshot**, use the **same candidate universe**, feed the **same local shadow broker**, and share the **same execution-cost and performance assumptions**.
 
-v0.5 preserves every v0.4 safety boundary and adds the first agentic experiment:
+There is still **no Robinhood execution path**. Every proposal is `execution_intent="research_only"`; Robinhood mutation tools remain outside the application read allowlist.
+
+## Experimental graph
 
 ```text
-Q   = deterministic cross-sectional momentum
-QF  = Q candidate set + blinded fundamental LLM + deterministic re-ranker
+                         ONE FROZEN SNAPSHOT
+                                │
+                         deterministic Q
+                                │
+                 ┌──────────────┼──────────────┐
+                 │              │              │
+                 │              │              │
+                 ↓              ↓              ↓
+                 Q        F candidate set   T candidate set
+                 │              │              │
+                 │        blinded F LLM   blinded T LLM
+                 │              │              │
+                 │          frozen JSON     frozen JSON
+                 │              │              │
+                 ├──────→ QF    │    QT ←──────┤
+                 │              │              │
+                 └──────────────┴──────┬───────┘
+                                      ↓
+                                     QTF
+                                      │
+                         SAME ShadowBroker / SPY
+                                      │
+                         paired all-arm evaluation
 ```
-
-The LLM **does not receive a broker tool, web tool, Robinhood MCP tool, ticker, company name, company profile, or final portfolio-sizing authority**. It consumes only a sanitized point-in-time subset of the frozen `get_equity_fundamentals`, `get_financials`, and `get_earnings_results` observations.
-
-There is still **no Robinhood execution path**. All mutation tools remain outside `READ_ONLY_ALLOWLIST`; both Q and QF proposals are marked `execution_intent="research_only"` and feed only the local v0.4 shadow broker.
 
 ## Setup
 
-Install the normal research stack plus the isolated LLM extra:
-
 ```bash
 uv sync --extra dev --extra llm
-```
-
-Set the API key in your shell (do not commit it):
-
-```bash
 export OPENAI_API_KEY='...'
 ```
 
@@ -51,8 +60,6 @@ export TRADING_AGENT_LLM_MODEL=gpt-5.6-terra
 export TRADING_AGENT_LLM_REASONING=low
 ```
 
-Then:
-
 ```bash
 uv run trading-agent doctor
 ```
@@ -60,29 +67,23 @@ uv run trading-agent doctor
 Expected safety line:
 
 ```text
-Execution    : DISABLED (v0.5 research + shadow only)
+Execution    : DISABLED (v0.6 four-arm research + shadow only)
 ```
 
-## 1. Capture one frozen forward snapshot
-
-Keep the strategy universe and benchmark separate:
+## 1. Capture exactly one forward snapshot per rebalance observation
 
 ```bash
 uv run trading-agent snapshot \
   --symbols AAPL,MSFT,NVDA,GOOGL,AMZN,META,AVGO,JPM,XOM,COST \
   --benchmark SPY \
   --history-days 180
-```
 
-The snapshot contains the read-only account state and point-in-time market/fundamental data used by **both** experimental arms. Persisted brokerage identifiers remain redacted.
-
-```bash
 LATEST=$(ls -t data/snapshots/*.json | head -1)
 ```
 
-## 2. Q control arm
+The benchmark is captured but excluded from cross-sectional ranking.
 
-The deterministic score remains:
+## 2. Q control arm
 
 ```text
 Q = 0.50 * z(return_20d)
@@ -90,289 +91,252 @@ Q = 0.50 * z(return_20d)
   - 0.20 * z(realized_vol_20d)
 ```
 
-Run one Q shadow observation:
+```bash
+uv run trading-agent shadow-cycle "$LATEST" --name momentum_v1
+```
+
+## 3. F — blinded fundamental agent
+
+Unchanged from v0.5:
 
 ```bash
-uv run trading-agent shadow-cycle "$LATEST" \
-  --name momentum_v1 \
-  --top-k 5 \
-  --gross-exposure 0.25 \
-  --max-position-weight 0.05
+uv run trading-agent fundamental-agent "$LATEST" --candidate-k 10
+F_AGENT=$(ls -t data/agents/fundamental/*.json | head -1)
 ```
 
-This uses the v0.4 frozen-price, spread, slippage, fee, idempotency, point-in-time, single-writer, and SPY benchmark machinery unchanged.
+The model receives only sanitized, point-in-time structured fundamental/financial/earnings evidence. Ticker, company name/profile, sector/industry, common security identifiers, session price/volume fields, arbitrary free text, and all tools are removed.
 
-## 3. Fundamental Agent — blinded evidence only
+The LLM emits five dimensions plus confidence; local Python computes the final F scalar:
 
-Run the LLM once for the top quant candidates:
+```text
+F_raw = mean(growth, profitability, valuation, earnings, trend)
+F     = 0.5 + (F_raw - 0.5) * confidence
+```
+
+QF primary-arm formula remains:
+
+```text
+QF = 0.70 * z(Q) + 0.30 * z(F)
+```
 
 ```bash
-uv run trading-agent fundamental-agent "$LATEST" \
-  --candidate-k 10
+uv run trading-agent qf-shadow-cycle "$LATEST" "$F_AGENT" --name qf_v1
 ```
 
-The command prints the immutable artifact path, for example:
+## 4. T — new blinded technical agent
+
+```bash
+uv run trading-agent technical-agent "$LATEST" --candidate-k 10
+T_AGENT=$(ls -t data/agents/technical/*.json | head -1)
+```
+
+### Exact T model-input boundary
+
+The Technical Agent does **not** receive:
 
 ```text
-data/agents/fundamental/
-<snapshot_id>.openai.gpt-5-6-terra.low.fundamental_blinded_v1.json
+ticker / company name / sector / industry
+absolute price
+absolute SMA values
+absolute volume
+bar count
+absolute timestamp/date
+fundamental data
+news / web / MCP / broker tools
 ```
 
-The command **refuses to query the same stochastic model again** when that artifact already exists. `--force` exists for intentional reruns, but a clean forward experiment should normally preserve the first response.
-
-### Exact model-input boundary
-
-For each candidate, the program first associates Robinhood data conservatively by explicit ticker field/key. It never assigns an unlabeled row by array position.
-
-Then it strips identifiers and free text before the API call:
-
-```text
-removed:
-  ticker / symbol
-  company name
-  company profile / description
-  sector / industry
-  URL / logo / address
-  CIK / CUSIP / ISIN / FIGI / LEI / SEDOL / RIC
-  instrument IDs
-
-also removed from get_equity_fundamentals:
-  current session open/high/low/close
-  last-trade price
-  volume / overnight volume
-  52-week high/low
-```
-
-Arbitrary strings are removed; only numeric values, dates, booleans/null, and a tiny set of earnings/report-period categorical values survive. This also removes a large prompt-injection surface from free-text upstream data.
-
-The model sees a payload shaped like:
+It sees only dimensionless frozen features for one anonymous asset:
 
 ```json
 {
   "asset_id": "ANON_ASSET",
   "evidence": {
-    "get_equity_fundamentals": [...],
-    "get_financials": [...],
-    "get_earnings_results": [...]
+    "return_5d": 0.012,
+    "return_20d": 0.084,
+    "return_60d": 0.177,
+    "annualized_volatility_20d": 0.31,
+    "price_vs_sma20": 0.041,
+    "price_vs_sma50": 0.095,
+    "rsi_14": 67.2,
+    "volume_zscore_20d": 1.7
   }
 }
 ```
 
-The real symbol is associated with the output **outside** the model call.
-
-### Structured output contract
-
-The LLM returns only:
+The model returns only:
 
 ```text
-growth_score          [0,1]
-profitability_score   [0,1]
-valuation_score       [0,1]
-earnings_score        [0,1]
-trend_score           [0,1]
-confidence            [0,1]
-data_sufficiency      low / medium / high
+trend_strength_score          [0,1]
+momentum_consistency_score    [0,1]
+participation_score           [0,1]
+volatility_quality_score      [0,1]
+extension_quality_score       [0,1]
+confidence                    [0,1]
+data_sufficiency              low / medium / high
 positive_evidence
 negative_evidence
 missing_evidence
 summary
 ```
 
-It does **not** return BUY/SELL/HOLD, target price, expected return, position size, or a final overall portfolio score.
+It cannot return BUY/SELL/HOLD, expected return, target price, target weight, or final rank.
 
-v0.5 uses the OpenAI Responses API with Pydantic Structured Outputs, `store=False`, no tools, and the developer prompt hash is persisted alongside every artifact. The exact sanitized model input is also persisted with a SHA-256 hash for replay/audit.
-
-If no safely attributable structured fundamental data exists for a candidate, no LLM call is made. The program assigns a deterministic neutral 0.5 vector with confidence 0 rather than asking the model to invent missing data.
-
-## 4. Deterministic QF re-ranker
-
-Use the artifact path printed above:
-
-```bash
-AGENT=data/agents/fundamental/<artifact>.json
-
-uv run trading-agent qf-proposal "$LATEST" "$AGENT" \
-  --top-k 5 \
-  --fundamental-weight 0.30 \
-  --gross-exposure 0.25 \
-  --max-position-weight 0.05
-```
-
-The LLM is deliberately prevented from supplying the final fundamental scalar. Locally:
+Local Python computes:
 
 ```text
-five_dimension_mean = mean(
-  growth,
-  profitability,
-  valuation,
-  earnings,
-  trend
+T_raw = mean(
+  trend_strength,
+  momentum_consistency,
+  participation,
+  volatility_quality,
+  extension_quality
 )
 
-confidence_shrunk_fundamental
-  = 0.5 + (five_dimension_mean - 0.5) * confidence
+T = 0.5 + (T_raw - 0.5) * confidence
 ```
 
-Thus low confidence shrinks toward **neutral**, not bearish.
-
-Across only the pre-declared top `candidate_k` Q candidates:
+QT primary-arm formula:
 
 ```text
-QF = 0.70 * z(Q momentum score)
-   + 0.30 * z(confidence-shrunk fundamental composite)
+QT = 0.70 * z(Q) + 0.30 * z(T)
 ```
-
-The default `0.30` fundamental weight is an experimental parameter, not a claim of optimality. Keep it fixed prospectively for the primary forward arm; alternative weights should be separate pre-declared ablations.
-
-QF positions use the same equal-weight/top-k/gross-exposure/max-position logic as Q. This prevents the LLM arm from receiving a different position-sizing advantage.
-
-QF proposal artifacts include:
-
-```text
-snapshot ID
-feature schema
-agent schema
-provider / model
-prompt version + prompt hash
-input/output token counts
-candidate_k
-fundamental_weight
-all Q / F / combined cross-sectional scores
-final target positions
-```
-
-## 5. QF shadow cycle
-
-Use the **previously frozen** LLM artifact; this command never calls an LLM:
 
 ```bash
-uv run trading-agent qf-shadow-cycle "$LATEST" "$AGENT" \
-  --name qf_v1 \
-  --top-k 5 \
-  --fundamental-weight 0.30 \
-  --gross-exposure 0.25 \
-  --max-position-weight 0.05
+uv run trading-agent qt-shadow-cycle "$LATEST" "$T_AGENT" --name qt_v1
 ```
 
-The resulting QF portfolio goes through the exact same v0.4 `ShadowStore`, price extraction, simulated bid/ask fills, slippage, fees, SPY buy-and-hold benchmark, NAV ledger, and performance evaluator as the Q arm.
+## 5. QTF — independent F + T evidence
 
-This separation is intentional:
+QTF requires the fundamental and technical artifacts to have the **same candidate symbols in the same pre-declared order**. It fails closed otherwise.
+
+Primary QTF formula:
 
 ```text
-LLM call
-  -> immutable evidence artifact
-     -> deterministic QF proposal
-        -> shadow execution
+QTF = 0.50 * z(Q)
+    + 0.25 * z(F)
+    + 0.25 * z(T)
 ```
-
-not:
-
-```text
-LLM -> broker
-```
-
-## 6. Daily paired forward workflow
-
-For each intended rebalance date, capture **one** snapshot and feed that same snapshot to both arms:
 
 ```bash
-uv run trading-agent snapshot \
-  --symbols AAPL,MSFT,NVDA,GOOGL,AMZN,META,AVGO,JPM,XOM,COST \
-  --benchmark SPY \
-  --history-days 180
+uv run trading-agent qtf-shadow-cycle \
+  "$LATEST" "$F_AGENT" "$T_AGENT" \
+  --name qtf_v1
+```
 
-LATEST=$(ls -t data/snapshots/*.json | head -1)
+Weights must sum to exactly 1.0. Alternative weights should be treated as separately declared ablations rather than tuned after observing forward PnL.
 
-# Q
-uv run trading-agent shadow-cycle "$LATEST" --name momentum_v1
+## 6. Inspect deterministic proposal artifacts
 
-# Frozen LLM evidence
-uv run trading-agent fundamental-agent "$LATEST" --candidate-k 10
-AGENT=$(ls -t data/agents/fundamental/*.json | head -1)
+```bash
+uv run trading-agent qf-proposal  "$LATEST" "$F_AGENT"
+uv run trading-agent qt-proposal  "$LATEST" "$T_AGENT"
+uv run trading-agent qtf-proposal "$LATEST" "$F_AGENT" "$T_AGENT"
+```
 
-# QF
-uv run trading-agent qf-shadow-cycle "$LATEST" "$AGENT" --name qf_v1
+Artifacts live in:
 
-# Same evaluator
-uv run trading-agent shadow-report --name momentum_v1
-uv run trading-agent shadow-report --name qf_v1
+```text
+data/features/
+data/agents/fundamental/
+data/agents/technical/
+data/proposals/
+data/shadow/
+```
+
+Generated research data are gitignored.
+
+## 7. Four-arm paired report
+
+Pairwise comparison remains available:
+
+```bash
 uv run trading-agent shadow-compare --left momentum_v1 --right qf_v1
 ```
 
-`shadow-compare` aligns the two ledgers by the exact `source_snapshot_id`, reports QF-minus-Q total-return/Sharpe differences when available, and computes mean paired period-return delta and QF period win rate only on common snapshots. If the ledgers are not perfectly paired, it emits a diagnostic rather than silently comparing different date sets.
+v0.6 adds an exact all-arm intersection report:
 
-For clean attribution, keep these fixed between Q and QF:
-
-```text
-snapshot
-universe rule
-Q feature definitions
-rebalance time
-final top_k
-gross exposure
-max position weight
-benchmark
-fill model
-slippage / fee assumptions
+```bash
+uv run trading-agent shadow-matrix \
+  --arms momentum_v1,qf_v1,qt_v1,qtf_v1
 ```
 
-The intended treatment difference is only the frozen fundamental-agent evidence plus its deterministic 30% re-ranking weight.
+`shadow-matrix` is strict by default: all requested ledgers must contain the same `source_snapshot_id` set or the command fails closed. `--allow-unpaired` is available only for exploratory work; in that mode it restricts metrics to the exact all-arm intersection and prints a warning. Returns, Sharpe, drawdown, turnover, paired period-return deltas, and win rates are therefore not silently computed over mismatched observation dates.
 
-## Agent artifact economics
+## Daily v0.6 workflow
 
-v0.5 records model **input and output token counts** per candidate and in the QF proposal. It deliberately does not hard-code dollar cost because API pricing can change over time. A later evaluator can apply a dated price table to the immutable token ledger.
+```bash
+# 1. One frozen observation
+uv run trading-agent snapshot \
+  --symbols AAPL,MSFT,NVDA,GOOGL,AMZN,META,AVGO,JPM,XOM,COST \
+  --benchmark SPY --history-days 180
+LATEST=$(ls -t data/snapshots/*.json | head -1)
+
+# 2. Q
+uv run trading-agent shadow-cycle "$LATEST" --name momentum_v1
+
+# 3. Frozen independent evidence artifacts
+uv run trading-agent fundamental-agent "$LATEST" --candidate-k 10
+uv run trading-agent technical-agent   "$LATEST" --candidate-k 10
+F_AGENT=$(ls -t data/agents/fundamental/*.json | head -1)
+T_AGENT=$(ls -t data/agents/technical/*.json | head -1)
+
+# 4. QF / QT / QTF
+uv run trading-agent qf-shadow-cycle  "$LATEST" "$F_AGENT" --name qf_v1
+uv run trading-agent qt-shadow-cycle  "$LATEST" "$T_AGENT" --name qt_v1
+uv run trading-agent qtf-shadow-cycle "$LATEST" "$F_AGENT" "$T_AGENT" --name qtf_v1
+
+# 5. Exact paired matrix
+uv run trading-agent shadow-matrix
+```
+
+## Why T does not simply replace Q
+
+The deterministic Q baseline is retained as a fixed control and anchor. T is intentionally an **interpretation/re-ranking layer** over additional dimensionless technical context (5D return, MA distance, RSI, volume participation) while Q itself remains a transparent linear factor model. This allows the experiment to test whether an LLM adds useful nonlinear technical interpretation instead of hiding all technical logic inside the model.
 
 ## Research safety invariants
 
 1. Robinhood mutation tools are not in `READ_ONLY_ALLOWLIST`.
-2. The Fundamental Agent has no Robinhood/MCP/web/functions/tools.
-3. Model requests use sanitized frozen data, not live tool calls.
-4. Ticker/name/profile and common security identifiers are removed from model input.
-5. Arbitrary upstream text is removed before the LLM boundary.
-6. Missing safely attributable data produces a deterministic neutral result; no hallucination request is made.
-7. The LLM does not output a final portfolio weight or direct order action.
-8. Fundamental composite and QF combination are deterministic local functions.
-9. Every LLM input is persisted and SHA-256 hashed; prompt version/hash, model, response ID, and tokens are recorded.
-10. Responses are frozen once; same-model reruns are refused by default.
-11. Q and QF share the exact same shadow execution/evaluation machinery.
-12. All proposals remain `research_only`.
-13. Interpolated and future-dated OHLCV bars remain excluded.
-14. A snapshot ID can enter each shadow portfolio only once.
-15. Shadow mutation remains single-writer under an OS file lock.
+2. F and T agents have no Robinhood/MCP/web/functions/tools.
+3. All model requests use frozen data; no agent makes live tool calls.
+4. Ticker/company identity is removed before both LLM boundaries.
+5. T additionally receives no absolute price, volume, or timestamp.
+6. Missing evidence produces a deterministic neutral 0.5 vector with confidence 0.
+7. Neither LLM can output portfolio weights or order actions.
+8. F/T composites and QF/QT/QTF combinations are deterministic local functions.
+9. Prompt version/hash, sanitized input/hash, model, response ID, and token usage are persisted.
+10. Existing same-model artifacts are not re-queried unless `--force` is explicit.
+11. Q/QF/QT/QTF use the same frozen snapshot and shadow execution engine.
+12. Every proposal remains `research_only`.
+13. Interpolated and future-dated OHLCV bars are excluded.
+14. Each `snapshot_id` can enter each shadow arm only once.
+15. Shadow state remains single-writer under an OS file lock.
+16. QTF refuses mismatched F/T candidate sets or weights that do not sum to 1.
+17. `shadow-matrix` uses only snapshot IDs common to all arms.
 
 ## Repository layout
 
 ```text
 src/robinhood_agent/
-├── account.py
-├── cli.py
-├── config.py
-├── fundamental.py     # blinded extraction + agent run artifact
-├── llm.py             # OpenAI Responses Structured Output adapter; no tools
-├── market.py
-├── mcp_client.py
-├── models.py
-├── normalization.py
-├── oauth_store.py
-├── performance.py
-├── permissions.py
-├── pricing.py
-├── qf.py              # deterministic Q + F re-ranker
-├── quant.py            # point-in-time features + Q control arm
-├── redaction.py
-├── shadow.py           # shared local simulator + ledger
-└── snapshot.py
+├── fundamental.py     # blinded F extraction + frozen artifact
+├── technical.py       # blinded dimensionless T input + frozen artifact
+├── llm.py             # tool-free OpenAI Structured Output adapters
+├── qf.py              # deterministic Q + F
+├── multifactor.py     # deterministic Q + T and Q + F + T
+├── quant.py            # point-in-time features + Q baseline
+├── shadow.py           # shared local simulator + append-only ledger
+├── performance.py      # shared evaluator + paired comparison
+└── ...
 ```
 
-## Experimental roadmap after v0.5
+## Experimental roadmap
 
 ```text
-Q      deterministic momentum + shadow execution       <- v0.4
-QF     + blinded fundamental LLM                       <- v0.5
-QT     + technical/reasoning LLM
-QTF    + combined independent evidence
-QTFC   + adversarial critic
+Q      deterministic momentum                         <- v0.4
+QF     + blinded fundamental LLM                      <- v0.5
+QT     + blinded dimensionless technical LLM         <- v0.6
+QTF    + independent F + T evidence                   <- v0.6
+QTFC   + adversarial critic                           <- next research layer
 QTFCM  + statistically promoted memory
 ```
 
-The next milestone should still **not** add Robinhood live execution. The most useful v0.6 work is to automate paired Q-vs-QF experiment reporting/calibration, then add a technical-reasoning arm only after enough forward observations exist to verify the first LLM layer behaves sensibly.
+The next milestone should still **not** add Robinhood live execution. The natural next layer is an adversarial critic that receives frozen Q/F/T evidence and can only reduce confidence or veto a candidate, followed by a statistically gated memory system after enough forward observations exist.

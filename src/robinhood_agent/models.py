@@ -267,6 +267,132 @@ class FundamentalAugmentedProposal(BaseModel):
     diagnostics: list[str] = Field(default_factory=list)
 
 
+class TechnicalAssessment(BaseModel):
+    """Structured, blinded LLM assessment of dimensionless technical evidence only."""
+
+    trend_strength_score: float = Field(ge=0.0, le=1.0)
+    momentum_consistency_score: float = Field(ge=0.0, le=1.0)
+    participation_score: float = Field(ge=0.0, le=1.0)
+    volatility_quality_score: float = Field(ge=0.0, le=1.0)
+    extension_quality_score: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    data_sufficiency: Literal["low", "medium", "high"]
+    positive_evidence: list[str] = Field(max_length=5)
+    negative_evidence: list[str] = Field(max_length=5)
+    missing_evidence: list[str] = Field(max_length=5)
+    summary: str = Field(max_length=600)
+
+
+class TechnicalAgentObservation(BaseModel):
+    symbol: str
+    status: Literal["ok", "missing_data", "error"]
+    blinded_input_hash: str
+    blinded_input: dict[str, Any] = Field(default_factory=dict)
+    assessment: TechnicalAssessment | None = None
+    response_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    error: str | None = None
+
+
+class TechnicalAgentArtifact(BaseModel):
+    schema_version: Literal["0.6-technical-agent"] = "0.6-technical-agent"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    generated_at: datetime
+    provider: str
+    model: str
+    reasoning_effort: str
+    prompt_version: str
+    prompt_hash: str
+    candidate_k: int
+    candidate_symbols: list[str] = Field(default_factory=list)
+    observations: list[TechnicalAgentObservation] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class QTScore(BaseModel):
+    symbol: str
+    quant_score: float
+    technical_score: float
+    technical_confidence: float
+    z_quant_score: float
+    z_technical_score: float
+    combined_score: float
+
+
+class TechnicalAugmentedProposal(BaseModel):
+    schema_version: Literal["0.6-qt"] = "0.6-qt"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    source_feature_schema: str
+    source_agent_schema: str
+    generated_at: datetime
+    score_formula: str
+    prompt_version: str
+    prompt_hash: str
+    provider: str
+    model: str
+    llm_input_tokens: int
+    llm_output_tokens: int
+    candidate_k: int
+    top_k: int
+    technical_weight: float
+    requested_gross_exposure: float
+    max_position_weight: float
+    gross_exposure: float
+    cash_weight: float
+    scores: list[QTScore] = Field(default_factory=list)
+    positions: list[BaselinePosition] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class QTFScore(BaseModel):
+    symbol: str
+    quant_score: float
+    fundamental_score: float
+    technical_score: float
+    fundamental_confidence: float
+    technical_confidence: float
+    z_quant_score: float
+    z_fundamental_score: float
+    z_technical_score: float
+    combined_score: float
+
+
+class MultiFactorProposal(BaseModel):
+    schema_version: Literal["0.6-qtf"] = "0.6-qtf"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    source_feature_schema: str
+    source_fundamental_agent_schema: str
+    source_technical_agent_schema: str
+    generated_at: datetime
+    score_formula: str
+    fundamental_prompt_version: str
+    fundamental_prompt_hash: str
+    technical_prompt_version: str
+    technical_prompt_hash: str
+    fundamental_provider: str
+    technical_provider: str
+    fundamental_model: str
+    technical_model: str
+    llm_input_tokens: int
+    llm_output_tokens: int
+    candidate_k: int
+    top_k: int
+    quant_weight: float
+    fundamental_weight: float
+    technical_weight: float
+    requested_gross_exposure: float
+    max_position_weight: float
+    gross_exposure: float
+    cash_weight: float
+    scores: list[QTFScore] = Field(default_factory=list)
+    positions: list[BaselinePosition] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class QuoteMark(BaseModel):
     symbol: str
     as_of: datetime | None = None
