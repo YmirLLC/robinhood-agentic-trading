@@ -4,13 +4,12 @@ broker:
   account_selection: single_agentic_or_explicit
   execution_enabled: false
 snapshot:
-  history_days: 120
-  max_explicit_symbols: 20
+  history_days: 180
+  benchmark: SPY
   redact_account_identifiers: true
 market_data:
   bounds: regular
   adjustment_type: split
-
 features:
   source: frozen_daily_ohlcv
   returns: [5, 20, 60]
@@ -30,3 +29,11 @@ baseline:
   target_gross_exposure: 0.25
   max_position_weight: 0.05
   execution_intent: research_only
+shadow:
+  initial_cash: 100000
+  fractional_shares: true
+  benchmark: SPY
+  slippage_bps: 2.0
+  fee_bps: 0.0
+  min_trade_notional: 1.0
+  price_policy: quote_mid_with_bid_ask_execution_then_same_snapshot_close_fallback

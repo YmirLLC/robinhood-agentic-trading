@@ -86,10 +86,13 @@ async def capture_snapshot(
     settings: Settings,
     *,
     symbols: list[str] | str | None = None,
+    benchmark_symbols: list[str] | str | None = None,
     history_days: int = 120,
 ) -> tuple[RobinhoodSnapshot, Path]:
     """Capture account-scoped state plus optional explicit-symbol market data."""
     requested_symbols = normalize_symbols(symbols)
+    benchmark_symbols_list = normalize_symbols(benchmark_symbols) if requested_symbols else []
+    market_symbols = list(dict.fromkeys(requested_symbols + benchmark_symbols_list))
     capture_started_at = datetime.now(timezone.utc)
     client_wrapper = RobinhoodMCPClient(settings)
 
@@ -157,9 +160,9 @@ async def capture_snapshot(
                 tool_name=tool_name,
             )
 
-        if requested_symbols:
+        if market_symbols:
             # Quote endpoint supports larger batches, but <=20 preserves official-close data.
-            for idx, batch in enumerate(batches(requested_symbols, 20), start=1):
+            for idx, batch in enumerate(batches(market_symbols, 20), start=1):
                 await _observe(
                     client=client,
                     descriptor_by_name=descriptor_by_name,
@@ -170,7 +173,7 @@ async def capture_snapshot(
                 )
 
             # Fundamentals and historicals are capped at 10 symbols per call by live schema.
-            for idx, batch in enumerate(batches(requested_symbols, 10), start=1):
+            for idx, batch in enumerate(batches(market_symbols, 10), start=1):
                 await _observe(
                     client=client,
                     descriptor_by_name=descriptor_by_name,
@@ -207,7 +210,7 @@ async def capture_snapshot(
                         },
                     )
 
-            for idx, batch in enumerate(batches(requested_symbols, 20), start=1):
+            for idx, batch in enumerate(batches(market_symbols, 20), start=1):
                 await _observe(
                     client=client,
                     descriptor_by_name=descriptor_by_name,
@@ -218,7 +221,7 @@ async def capture_snapshot(
                 )
 
             # Earnings endpoint is explicitly one ticker per call.
-            for symbol in requested_symbols:
+            for symbol in market_symbols:
                 await _observe(
                     client=client,
                     descriptor_by_name=descriptor_by_name,
@@ -236,7 +239,8 @@ async def capture_snapshot(
         context=SnapshotContext(
             selected_account=selected_account,
             requested_symbols=requested_symbols,
-            history_days=history_days if requested_symbols else None,
+            benchmark_symbols=benchmark_symbols_list,
+            history_days=history_days if market_symbols else None,
         ),
         tool_catalog=catalog,
         observations=observations,

@@ -23,12 +23,20 @@ class Settings:
         return self.data_dir / "snapshots"
 
     @property
+    def normalized_dir(self) -> Path:
+        return self.data_dir / "normalized"
+
+    @property
     def feature_dir(self) -> Path:
         return self.data_dir / "features"
 
     @property
     def proposal_dir(self) -> Path:
         return self.data_dir / "proposals"
+
+    @property
+    def shadow_dir(self) -> Path:
+        return self.data_dir / "shadow"
 
 
 def load_settings() -> Settings:

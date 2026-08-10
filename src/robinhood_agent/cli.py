@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 
 import typer
@@ -10,14 +11,43 @@ from .config import load_settings
 from .market import normalize_symbols
 from .mcp_client import RobinhoodMCPClient, _jsonable
 from .models import mask_identifier
+from .normalization import normalize_account_data
+from .performance import build_performance_report
 from .permissions import READ_ONLY_ALLOWLIST
+from .pricing import extract_quote_marks
 from .quant import build_feature_artifact, build_momentum_baseline, load_snapshot, save_json_model
+from .shadow import ShadowStore, ShadowTradingError, process_shadow_cycle
 from .snapshot import capture_snapshot
 
 app = typer.Typer(
     no_args_is_help=True,
     help="Read-first Robinhood Agentic Trading research CLI.",
 )
+
+
+def _snapshot_time(payload: dict) -> datetime:
+    raw = payload.get("captured_at")
+    if not isinstance(raw, str):
+        return datetime.now(timezone.utc)
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _benchmark_symbols(payload: dict) -> set[str]:
+    context = payload.get("context", {})
+    if not isinstance(context, dict):
+        return set()
+    return {
+        str(symbol).strip().upper()
+        for symbol in context.get("benchmark_symbols", [])
+        if str(symbol).strip()
+    }
 
 
 @app.command()
@@ -27,9 +57,10 @@ def doctor() -> None:
     typer.echo(f"MCP endpoint : {settings.robinhood_mcp_url}")
     typer.echo(f"OAuth store  : {settings.oauth_store}")
     typer.echo(f"Snapshot dir : {settings.snapshot_dir}")
+    typer.echo(f"Shadow dir   : {settings.shadow_dir}")
     configured = mask_identifier(settings.account_number) if settings.account_number else "auto"
     typer.echo(f"Account      : {configured}")
-    typer.echo("Execution    : DISABLED (v0.3 research-only)")
+    typer.echo("Execution    : DISABLED (v0.4 shadow-only)")
 
 
 @app.command("tools")
@@ -78,7 +109,12 @@ def snapshot(
     symbols: str | None = typer.Option(
         None,
         "--symbols",
-        help="Optional comma-separated equities to enrich with quotes/history/fundamentals/earnings.",
+        help="Comma-separated strategy universe to enrich with market data.",
+    ),
+    benchmark: str = typer.Option(
+        "SPY",
+        "--benchmark",
+        help="Benchmark symbol captured alongside --symbols but excluded from baseline ranking.",
     ),
     history_days: int = typer.Option(
         120,
@@ -92,9 +128,11 @@ def snapshot(
     async def run() -> None:
         settings = load_settings()
         requested_symbols = normalize_symbols(symbols)
+        benchmark_symbols = normalize_symbols(benchmark) if requested_symbols else []
         snapshot_obj, path = await capture_snapshot(
             settings,
             symbols=requested_symbols,
+            benchmark_symbols=benchmark_symbols,
             history_days=history_days,
         )
         ok = sum(obs.status == "ok" for obs in snapshot_obj.observations.values())
@@ -104,16 +142,47 @@ def snapshot(
         errors = sum(obs.status == "error" for obs in snapshot_obj.observations.values())
         account = snapshot_obj.context.selected_account
 
-        typer.echo(f"Snapshot: {snapshot_obj.snapshot_id}")
-        typer.echo(f"Saved   : {path}")
+        typer.echo(f"Snapshot : {snapshot_obj.snapshot_id}")
+        typer.echo(f"Saved    : {path}")
         if account is not None:
-            typer.echo(f"Account : {account.display_name} ({account.masked_account_number})")
+            typer.echo(f"Account  : {account.display_name} ({account.masked_account_number})")
         if requested_symbols:
-            typer.echo(f"Symbols : {', '.join(requested_symbols)}")
-        typer.echo(f"Tools   : ok={ok}, skipped={skipped}, errors={errors}")
+            typer.echo(f"Universe : {', '.join(requested_symbols)}")
+            if benchmark_symbols:
+                typer.echo(f"Benchmark: {', '.join(benchmark_symbols)}")
+        typer.echo(f"Tools    : ok={ok}, skipped={skipped}, errors={errors}")
         typer.echo("Execution remains disabled.")
 
     asyncio.run(run())
+
+
+@app.command("account-state")
+def account_state_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+) -> None:
+    """Normalize frozen portfolio/position observations without contacting Robinhood."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    artifact = normalize_account_data(payload)
+    output = settings.normalized_dir / f"{artifact.source_snapshot_id}.account.json"
+    save_json_model(artifact, output)
+    typer.echo(f"Account data: {artifact.source_snapshot_id}")
+    typer.echo(f"Saved       : {output}")
+    if artifact.portfolio is not None:
+        values = artifact.portfolio
+        typer.echo(
+            "Portfolio   : "
+            f"total={values.total_value if values.total_value is not None else 'N/A'} "
+            f"equity={values.equity_value if values.equity_value is not None else 'N/A'} "
+            f"cash={values.cash if values.cash is not None else 'N/A'} "
+            f"buying_power={values.buying_power if values.buying_power is not None else 'N/A'}"
+        )
+    typer.echo(f"Positions   : {len(artifact.positions)}")
+    for position in artifact.positions:
+        avg = "N/A" if position.average_cost is None else f"${position.average_cost:.4f}"
+        typer.echo(f"  {position.symbol:6} qty={position.quantity:.6f} avg_cost={avg}")
+    for item in artifact.diagnostics:
+        typer.echo(f"  ! {item}")
 
 
 @app.command("features")
@@ -159,12 +228,14 @@ def baseline_command(
     if not artifact.features:
         typer.echo("No parseable equity histories were found in this snapshot.", err=True)
         raise typer.Exit(code=2)
+    excluded = _benchmark_symbols(snapshot_payload)
     try:
         proposal = build_momentum_baseline(
             artifact,
             top_k=top_k,
             target_gross_exposure=gross_exposure,
             max_position_weight=max_position_weight,
+            exclude_symbols=excluded,
         )
     except ValueError as exc:
         typer.echo(f"Baseline unavailable: {exc}", err=True)
@@ -178,6 +249,8 @@ def baseline_command(
     typer.echo(f"Proposal: {proposal.source_snapshot_id}")
     typer.echo(f"Saved   : {proposal_output}")
     typer.echo(f"Formula : {proposal.score_formula}")
+    if proposal.excluded_symbols:
+        typer.echo(f"Excluded: {', '.join(proposal.excluded_symbols)}")
     typer.echo(
         f"Gross   : {proposal.gross_exposure:.1%} | Cash: {proposal.cash_weight:.1%} | "
         f"Eligible: {proposal.eligible_symbols}"
@@ -188,6 +261,140 @@ def baseline_command(
             f"target={position.target_weight:.1%} score={position.score:+.4f}"
         )
     typer.echo("RESEARCH ONLY: this proposal is not connected to an execution path.")
+
+
+@app.command("shadow-cycle")
+def shadow_cycle_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    name: str = typer.Option("momentum_v1", "--name"),
+    initial_cash: float = typer.Option(100_000.0, "--initial-cash", min=1.0),
+    benchmark: str = typer.Option("SPY", "--benchmark"),
+    top_k: int = typer.Option(5, "--top-k", min=1),
+    gross_exposure: float = typer.Option(0.25, "--gross-exposure", min=0.01, max=1.0),
+    max_position_weight: float = typer.Option(0.05, "--max-position-weight", min=0.01, max=1.0),
+    slippage_bps: float = typer.Option(2.0, "--slippage-bps", min=0.0),
+    fee_bps: float = typer.Option(0.0, "--fee-bps", min=0.0),
+    min_trade_notional: float = typer.Option(1.0, "--min-trade-notional", min=0.0),
+) -> None:
+    """Run one frozen-snapshot shadow rebalance and append the local NAV ledger."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    artifact = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+    excluded = _benchmark_symbols(payload) | {benchmark.strip().upper()}
+    try:
+        proposal = build_momentum_baseline(
+            artifact,
+            top_k=top_k,
+            target_gross_exposure=gross_exposure,
+            max_position_weight=max_position_weight,
+            exclude_symbols=excluded,
+        )
+        prices, price_diagnostics = extract_quote_marks(payload, artifact)
+        store = ShadowStore(settings.shadow_dir, name)
+        entry, fills, report = process_shadow_cycle(
+            store,
+            proposal,
+            prices,
+            observed_at=_snapshot_time(payload),
+            initial_cash=initial_cash,
+            benchmark_symbol=benchmark,
+            slippage_bps=slippage_bps,
+            fee_bps=fee_bps,
+            min_trade_notional=min_trade_notional,
+        )
+    except (ValueError, ShadowTradingError) as exc:
+        typer.echo(f"Shadow cycle failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    save_json_model(artifact, settings.feature_dir / f"{artifact.source_snapshot_id}.features.json")
+    save_json_model(proposal, settings.proposal_dir / f"{artifact.source_snapshot_id}.momentum.json")
+
+    typer.echo(f"Shadow  : {name}")
+    typer.echo(f"Snapshot: {entry.source_snapshot_id}")
+    typer.echo(f"NAV     : ${entry.post_trade_nav:,.2f}")
+    typer.echo(f"Cash    : ${entry.cash:,.2f}")
+    typer.echo(f"Gross   : {entry.gross_exposure:.2%}")
+    typer.echo(f"Turnover: {entry.turnover:.2%} (one-way {entry.one_way_turnover:.2%})")
+    typer.echo(
+        f"Costs   : spread=${entry.spread_cost:,.4f} "
+        f"slippage=${entry.slippage_cost:,.4f} fees=${entry.fees:,.4f}"
+    )
+    if entry.benchmark_nav is not None:
+        typer.echo(f"{entry.benchmark_symbol:8}: ${entry.benchmark_nav:,.2f}")
+    typer.echo(f"Fills   : {len(fills)}")
+    for fill in fills:
+        typer.echo(
+            f"  {fill.side.upper():4} {fill.symbol:6} qty={fill.quantity:.6f} "
+            f"fill=${fill.fill_price:.4f} source={fill.price_source}"
+        )
+    for diagnostic in price_diagnostics + entry.diagnostics:
+        typer.echo(f"  ! {diagnostic}")
+    if report.total_return is not None:
+        typer.echo(f"Return  : {report.total_return:+.2%}")
+    typer.echo("SHADOW ONLY: no Robinhood order/review tool is reachable from this command.")
+
+
+@app.command("shadow-report")
+def shadow_report_command(
+    name: str = typer.Option("momentum_v1", "--name"),
+) -> None:
+    """Recompute and print performance metrics from the append-only shadow ledger."""
+    settings = load_settings()
+    try:
+        store = ShadowStore(settings.shadow_dir, name)
+        entries = store.load_ledger()
+    except ShadowTradingError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    report = build_performance_report(name, entries)
+    store.save_report(report)
+
+    typer.echo(f"Shadow     : {name}")
+    typer.echo(f"Observations: {report.entries}")
+    if report.total_return is not None:
+        typer.echo(f"Total return: {report.total_return:+.2%}")
+    if report.benchmark_total_return is not None:
+        typer.echo(f"{report.benchmark_symbol:11}: {report.benchmark_total_return:+.2%}")
+    if report.excess_total_return is not None:
+        typer.echo(f"Excess      : {report.excess_total_return:+.2%}")
+    if report.annualized_return is not None:
+        typer.echo(f"CAGR        : {report.annualized_return:+.2%}")
+    if report.annualized_volatility is not None:
+        typer.echo(f"Ann. vol    : {report.annualized_volatility:.2%}")
+    if report.sharpe is not None:
+        typer.echo(f"Sharpe      : {report.sharpe:.3f}")
+    if report.sortino is not None:
+        typer.echo(f"Sortino     : {report.sortino:.3f}")
+    if report.max_drawdown is not None:
+        typer.echo(f"Max DD      : {report.max_drawdown:.2%}")
+    typer.echo(f"Turnover    : total={report.total_turnover:.2%} avg={report.average_turnover:.2%}")
+    typer.echo(
+        f"Costs       : spread=${report.total_spread_cost:,.4f} "
+        f"slippage=${report.total_slippage_cost:,.4f} fees=${report.total_fees:,.4f}"
+    )
+    for item in report.diagnostics:
+        typer.echo(f"  ! {item}")
+
+
+@app.command("shadow-state")
+def shadow_state_command(
+    name: str = typer.Option("momentum_v1", "--name"),
+) -> None:
+    """Show current local shadow holdings; this never contacts Robinhood."""
+    settings = load_settings()
+    store = ShadowStore(settings.shadow_dir, name)
+    state = store.load_state()
+    if state is None:
+        typer.echo(f"No shadow state exists for {name}.")
+        raise typer.Exit(code=1)
+    typer.echo(f"Shadow : {name}")
+    typer.echo(f"Cash   : ${state.cash:,.2f}")
+    typer.echo(f"Last NAV: ${state.last_nav:,.2f}" if state.last_nav is not None else "Last NAV: N/A")
+    typer.echo(f"Benchmark: {state.benchmark_symbol}")
+    for symbol, position in sorted(state.positions.items()):
+        typer.echo(
+            f"  {symbol:6} qty={position.quantity:.6f} avg_cost=${position.average_cost:.4f}"
+        )
 
 
 if __name__ == "__main__":

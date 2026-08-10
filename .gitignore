@@ -12,3 +12,7 @@ data/features/*.json
 !data/features/.gitkeep
 data/proposals/*.json
 !data/proposals/.gitkeep
+data/shadow/**
+!data/shadow/.gitkeep
+data/normalized/*.json
+!data/normalized/.gitkeep

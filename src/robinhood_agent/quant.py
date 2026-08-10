@@ -180,9 +180,14 @@ def parse_historical_bars(snapshot: dict[str, Any]) -> tuple[dict[str, list[Hist
     context = snapshot.get("context", {}) if isinstance(snapshot.get("context"), dict) else {}
     requested = {
         str(symbol).strip().upper()
-        for symbol in context.get("requested_symbols", [])
+        for symbol in (
+            list(context.get("requested_symbols", []))
+            + list(context.get("benchmark_symbols", []))
+        )
         if str(symbol).strip()
     }
+
+    cutoff = _to_datetime(snapshot.get("captured_at"))
 
     raw_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for payload in _historical_observation_payloads(snapshot):
@@ -196,6 +201,7 @@ def parse_historical_bars(snapshot: dict[str, Any]) -> tuple[dict[str, list[Hist
         by_time: dict[datetime, HistoricalBar] = {}
         dropped_interpolated = 0
         dropped_invalid = 0
+        dropped_future = 0
         for raw in raw_bars:
             if raw.get("interpolated") is True:
                 dropped_interpolated += 1
@@ -204,6 +210,9 @@ def parse_historical_bars(snapshot: dict[str, Any]) -> tuple[dict[str, list[Hist
             close = _to_float(_first(raw, _CLOSE_KEYS))
             if timestamp is None or close is None or close <= 0:
                 dropped_invalid += 1
+                continue
+            if cutoff is not None and timestamp > cutoff:
+                dropped_future += 1
                 continue
             bar = HistoricalBar(
                 timestamp=timestamp,
@@ -220,7 +229,7 @@ def parse_historical_bars(snapshot: dict[str, Any]) -> tuple[dict[str, list[Hist
             parsed[symbol] = bars
         diagnostics.append(
             f"{symbol}: bars={len(bars)}, dropped_interpolated={dropped_interpolated}, "
-            f"dropped_invalid={dropped_invalid}"
+            f"dropped_invalid={dropped_invalid}, dropped_future={dropped_future}"
         )
 
     missing = sorted(requested - set(parsed))
@@ -354,6 +363,7 @@ def build_momentum_baseline(
     top_k: int = 5,
     target_gross_exposure: float = 0.25,
     max_position_weight: float = 0.05,
+    exclude_symbols: set[str] | None = None,
 ) -> BaselineProposal:
     if top_k < 1:
         raise ValueError("top_k must be >= 1")
@@ -362,13 +372,22 @@ def build_momentum_baseline(
     if not 0 < max_position_weight <= 1:
         raise ValueError("max_position_weight must be in (0, 1]")
 
-    eligible = {
-        symbol: feature
-        for symbol, feature in artifact.features.items()
-        if feature.return_20d is not None
-        and feature.return_60d is not None
-        and feature.realized_vol_20d is not None
-    }
+    excluded = {symbol.strip().upper() for symbol in (exclude_symbols or set()) if symbol.strip()}
+    eligibility_diagnostics: dict[str, list[str]] = {}
+    eligible: dict[str, EquityFeatures] = {}
+    for symbol, feature in artifact.features.items():
+        reasons: list[str] = []
+        if symbol in excluded:
+            reasons.append("explicitly_excluded")
+        if feature.return_20d is None:
+            reasons.append("missing_return_20d")
+        if feature.return_60d is None:
+            reasons.append("missing_return_60d")
+        if feature.realized_vol_20d is None:
+            reasons.append("missing_realized_vol_20d")
+        eligibility_diagnostics[symbol] = reasons
+        if not reasons:
+            eligible[symbol] = feature
     if len(eligible) < 2:
         raise ValueError(
             "Need at least two symbols with 20D/60D return and 20D volatility for "
@@ -419,6 +438,8 @@ def build_momentum_baseline(
         gross_exposure=actual_gross,
         cash_weight=1.0 - actual_gross,
         eligible_symbols=len(eligible),
+        excluded_symbols=sorted(excluded),
+        eligibility_diagnostics=eligibility_diagnostics,
         scores=scores,
         positions=positions,
     )

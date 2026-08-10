@@ -24,12 +24,7 @@ class ToolObservation(BaseModel):
 
 
 class AccountState(BaseModel):
-    """Normalized account identity and access state from get_accounts.
-
-    Full account identifiers are needed in-memory for MCP calls, but snapshots are
-    redacted before persistence. Do not print this model directly in user-facing CLI
-    output; use masked_account_number.
-    """
+    """Normalized account identity and access state from get_accounts."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -57,11 +52,7 @@ class AccountState(BaseModel):
 
     @property
     def is_active(self) -> bool:
-        return (
-            self.state == "active"
-            and not self.deactivated
-            and not self.permanently_deactivated
-        )
+        return self.state == "active" and not self.deactivated and not self.permanently_deactivated
 
 
 def mask_identifier(value: str | None) -> str:
@@ -75,6 +66,7 @@ def mask_identifier(value: str | None) -> str:
 class SnapshotContext(BaseModel):
     selected_account: AccountState | None = None
     requested_symbols: list[str] = Field(default_factory=list)
+    benchmark_symbols: list[str] = Field(default_factory=list)
     history_days: int | None = None
 
 
@@ -87,6 +79,32 @@ class RobinhoodSnapshot(BaseModel):
     context: SnapshotContext = Field(default_factory=SnapshotContext)
     tool_catalog: list[ToolDescriptor]
     observations: dict[str, ToolObservation]
+
+
+class PortfolioState(BaseModel):
+    """Best-effort typed view of the frozen get_portfolio payload; raw_data is retained."""
+    total_value: float | None = None
+    equity_value: float | None = None
+    cash: float | None = None
+    buying_power: float | None = None
+    raw_data: dict[str, Any] = Field(default_factory=dict)
+
+
+class PositionState(BaseModel):
+    """Best-effort typed view of one frozen get_equity_positions row."""
+    symbol: str
+    quantity: float
+    average_cost: float | None = None
+    raw_data: dict[str, Any] = Field(default_factory=dict)
+
+
+class AccountDataArtifact(BaseModel):
+    schema_version: Literal["0.4-account-data"] = "0.4-account-data"
+    source_snapshot_id: UUID
+    generated_at: datetime
+    portfolio: PortfolioState | None = None
+    positions: list[PositionState] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
 
 
 class HistoricalBar(BaseModel):
@@ -151,7 +169,7 @@ class BaselinePosition(BaseModel):
 
 
 class BaselineProposal(BaseModel):
-    schema_version: Literal["0.3-baseline"] = "0.3-baseline"
+    schema_version: Literal["0.4-baseline"] = "0.4-baseline"
     execution_intent: Literal["research_only"] = "research_only"
     source_snapshot_id: UUID
     source_feature_schema: str
@@ -163,5 +181,114 @@ class BaselineProposal(BaseModel):
     gross_exposure: float
     cash_weight: float
     eligible_symbols: int
+    excluded_symbols: list[str] = Field(default_factory=list)
+    eligibility_diagnostics: dict[str, list[str]] = Field(default_factory=dict)
     scores: list[BaselineScore] = Field(default_factory=list)
     positions: list[BaselinePosition] = Field(default_factory=list)
+
+
+class QuoteMark(BaseModel):
+    symbol: str
+    as_of: datetime | None = None
+    mark: float
+    bid: float | None = None
+    ask: float | None = None
+    last_trade: float | None = None
+    source: str
+
+
+class ShadowPosition(BaseModel):
+    symbol: str
+    quantity: float
+    average_cost: float
+
+
+class ShadowFill(BaseModel):
+    schema_version: Literal["0.4-shadow-fill"] = "0.4-shadow-fill"
+    fill_id: UUID
+    source_snapshot_id: UUID
+    timestamp: datetime
+    symbol: str
+    side: Literal["buy", "sell"]
+    quantity: float
+    mark_price: float
+    reference_price: float
+    fill_price: float
+    price_source: str
+    gross_notional: float
+    spread_cost: float
+    slippage_cost: float
+    fee: float
+    cash_change: float
+
+
+class ShadowHoldingMark(BaseModel):
+    symbol: str
+    quantity: float
+    average_cost: float
+    mark_price: float
+    price_source: str
+    market_value: float
+    weight: float
+
+
+class ShadowState(BaseModel):
+    schema_version: Literal["0.4-shadow-state"] = "0.4-shadow-state"
+    portfolio_name: str
+    created_at: datetime
+    updated_at: datetime
+    initial_cash: float
+    cash: float
+    positions: dict[str, ShadowPosition] = Field(default_factory=dict)
+    benchmark_symbol: str = "SPY"
+    benchmark_units: float | None = None
+    last_snapshot_id: UUID | None = None
+    last_nav: float | None = None
+
+
+class ShadowLedgerEntry(BaseModel):
+    schema_version: Literal["0.4-shadow-ledger"] = "0.4-shadow-ledger"
+    portfolio_name: str
+    source_snapshot_id: UUID
+    observed_at: datetime
+    pre_trade_nav: float
+    post_trade_nav: float
+    cash: float
+    holdings: list[ShadowHoldingMark] = Field(default_factory=list)
+    gross_exposure: float
+    gross_traded_notional: float
+    turnover: float
+    one_way_turnover: float
+    spread_cost: float
+    slippage_cost: float
+    fees: float
+    fill_count: int
+    portfolio_period_return: float | None = None
+    benchmark_symbol: str | None = None
+    benchmark_price: float | None = None
+    benchmark_nav: float | None = None
+    benchmark_period_return: float | None = None
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class PerformanceReport(BaseModel):
+    schema_version: Literal["0.4-performance"] = "0.4-performance"
+    portfolio_name: str
+    benchmark_symbol: str | None = None
+    entries: int
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    total_return: float | None = None
+    annualized_return: float | None = None
+    annualized_volatility: float | None = None
+    sharpe: float | None = None
+    sortino: float | None = None
+    max_drawdown: float | None = None
+    benchmark_total_return: float | None = None
+    excess_total_return: float | None = None
+    total_turnover: float = 0.0
+    average_turnover: float = 0.0
+    total_spread_cost: float = 0.0
+    total_slippage_cost: float = 0.0
+    total_fees: float = 0.0
+    diagnostics: list[str] = Field(default_factory=list)

@@ -139,3 +139,18 @@ def test_baseline_requires_cross_section():
     artifact = build_feature_artifact(snapshot)
     with pytest.raises(ValueError, match="at least two symbols"):
         build_momentum_baseline(artifact)
+
+
+def test_baseline_can_exclude_benchmark_symbol():
+    artifact = build_feature_artifact(_snapshot())
+    proposal = build_momentum_baseline(artifact, top_k=3, exclude_symbols={"NVDA"})
+    assert "NVDA" in proposal.excluded_symbols
+    assert all(position.symbol != "NVDA" for position in proposal.positions)
+
+
+def test_parser_drops_bars_after_snapshot_capture_time():
+    snapshot = _snapshot()
+    snapshot["captured_at"] = "2026-01-20T00:00:00Z"
+    parsed, diagnostics = parse_historical_bars(snapshot)
+    assert parsed["AAPL"][-1].timestamp <= datetime(2026, 1, 20, tzinfo=timezone.utc)
+    assert any("dropped_future=" in item for item in diagnostics)
