@@ -1,0 +1,65 @@
+schema_version: 0.8-manifest
+experiment_id: primary_v1
+universe:
+  - AAPL
+  - MSFT
+  - NVDA
+  - GOOGL
+  - AMZN
+  - META
+  - AVGO
+  - JPM
+  - XOM
+  - COST
+benchmark: SPY
+history_days: 180
+candidate_k: 10
+
+decision_time:
+  timezone: America/New_York
+  local_time: "16:15"
+  tolerance_minutes: 30
+
+portfolio:
+  top_k: 5
+  gross_exposure: 0.25
+  max_position_weight: 0.05
+  initial_cash: 100000.0
+
+execution:
+  slippage_bps: 2.0
+  fee_bps: 0.0
+  min_trade_notional: 1.0
+
+llm:
+  provider: openai
+  model: gpt-5.6-terra
+  reasoning: low
+
+factors:
+  qf_fundamental_weight: 0.30
+  qt_technical_weight: 0.30
+  qtf_quant_weight: 0.50
+  qtf_fundamental_weight: 0.25
+  qtf_technical_weight: 0.25
+
+critic:
+  max_reduction: 0.50
+  veto_threshold: 0.80
+
+outcomes:
+  horizons: [1, 5, 10, 20]
+
+statistics:
+  hac_lags: 5
+  bootstrap_block_length: 5
+  bootstrap_resamples: 2000
+  bootstrap_seed: 20260811
+
+arms:
+  q: momentum_v1
+  qf: qf_v1
+  qt: qt_v1
+  qtf: qtf_v1
+  qtf_scaled: qtf_scaled_v1
+  qtfc: qtfc_v1

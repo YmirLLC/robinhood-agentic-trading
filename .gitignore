@@ -19,3 +19,9 @@ data/normalized/*.json
 
 data/agents/**/*.json
 !data/agents/**/.gitkeep
+data/outcomes/*.json
+!data/outcomes/.gitkeep
+data/cycles/**/*.json
+!data/cycles/**/.gitkeep
+data/research_reports/*.json
+!data/research_reports/.gitkeep

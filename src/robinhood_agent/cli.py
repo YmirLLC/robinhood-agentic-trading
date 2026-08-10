@@ -14,7 +14,18 @@ from .fundamental import PROMPT_VERSION as FUNDAMENTAL_PROMPT_VERSION, run_funda
 from .llm import OpenAICriticProvider, OpenAIFundamentalProvider, OpenAITechnicalProvider
 from .market import normalize_symbols
 from .mcp_client import RobinhoodMCPClient, _jsonable
-from .models import CriticAgentArtifact, FundamentalAgentArtifact, MultiFactorProposal, TechnicalAgentArtifact, mask_identifier
+from .models import (
+    BaselineProposal,
+    CriticAgentArtifact,
+    CriticAugmentedProposal,
+    ExposureMatchedProposal,
+    FundamentalAgentArtifact,
+    FundamentalAugmentedProposal,
+    MultiFactorProposal,
+    TechnicalAgentArtifact,
+    TechnicalAugmentedProposal,
+    mask_identifier,
+)
 from .normalization import normalize_account_data
 from .performance import build_performance_report, compare_shadow_ledgers
 from .permissions import READ_ONLY_ALLOWLIST
@@ -25,6 +36,16 @@ from .quant import build_feature_artifact, build_momentum_baseline, load_snapsho
 from .shadow import ShadowStore, ShadowTradingError, process_shadow_cycle
 from .technical import PROMPT_VERSION as TECHNICAL_PROMPT_VERSION, run_technical_agent
 from .critic import PROMPT_VERSION as CRITIC_PROMPT_VERSION, build_qtfc_proposal, run_critic_agent
+from .experiment import (
+    ResearchCycleArtifact,
+    build_exposure_matched_proposal,
+    file_sha256,
+    load_manifest,
+)
+from .inference import infer_paired_shadow_effect
+from .outcomes import ForwardOutcomeArtifact, build_forward_outcomes
+from .research_cycle import run_research_cycle
+from .research_eval import build_research_evaluation
 from .snapshot import capture_snapshot
 
 app = typer.Typer(
@@ -71,7 +92,7 @@ def doctor() -> None:
     typer.echo(f"LLM provider : {settings.llm_provider}")
     typer.echo(f"LLM model    : {settings.llm_model}")
     typer.echo(f"LLM reasoning: {settings.llm_reasoning_effort}")
-    typer.echo("Execution    : DISABLED (v0.7 critic research + shadow only)")
+    typer.echo("Execution    : DISABLED (v0.8 hardened forward research + shadow only)")
 
 
 @app.command("tools")
@@ -359,6 +380,10 @@ def _load_qtf_proposal(path: Path) -> MultiFactorProposal:
     return MultiFactorProposal.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+def _load_qtfc_proposal(path: Path) -> CriticAugmentedProposal:
+    return CriticAugmentedProposal.model_validate_json(path.read_text(encoding="utf-8"))
+
+
 def _qtfc_proposal_path(settings, proposal) -> Path:
     slug = _safe_model_slug(proposal.critic_model)
     mr = f"{proposal.max_reduction:.3f}".replace(".", "p")
@@ -386,7 +411,7 @@ def fundamental_agent_command(
     settings = load_settings()
     if settings.llm_provider.lower() != "openai":
         typer.echo(
-            f"Unsupported v0.7 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            f"Unsupported v0.8 provider: {settings.llm_provider}. Only 'openai' is implemented.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -480,7 +505,7 @@ def technical_agent_command(
     settings = load_settings()
     if settings.llm_provider.lower() != "openai":
         typer.echo(
-            f"Unsupported v0.7 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            f"Unsupported v0.8 provider: {settings.llm_provider}. Only 'openai' is implemented.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -969,7 +994,7 @@ def critic_agent_command(
     settings = load_settings()
     if settings.llm_provider.lower() != "openai":
         typer.echo(
-            f"Unsupported v0.7 provider: {settings.llm_provider}. Only 'openai' is implemented.",
+            f"Unsupported v0.8 provider: {settings.llm_provider}. Only 'openai' is implemented.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -1118,6 +1143,290 @@ def qtfc_shadow_cycle_command(
     if report.total_return is not None:
         typer.echo(f"Return   : {report.total_return:+.2%}")
     typer.echo("SHADOW ONLY: QTFC has no Robinhood write path; critic-released weight remains cash.")
+
+
+
+@app.command("qtf-scaled-proposal")
+def qtf_scaled_proposal_command(
+    qtf_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    qtfc_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+) -> None:
+    """Create the critic-exposure-matched QTF control without using critic cross-sectional information."""
+    settings = load_settings()
+    qtf = _load_qtf_proposal(qtf_proposal_path)
+    qtfc = _load_qtfc_proposal(qtfc_proposal_path)
+    try:
+        proposal = build_exposure_matched_proposal(
+            qtf,
+            qtfc,
+            source_qtf_artifact_hash=file_sha256(qtf_proposal_path),
+            source_qtfc_artifact_hash=file_sha256(qtfc_proposal_path),
+        )
+    except ValueError as exc:
+        typer.echo(f"QTF-SCALE proposal failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    output = settings.proposal_dir / f"{proposal.source_snapshot_id}.qtf-scaled.json"
+    save_json_model(proposal, output)
+    typer.echo(f"Proposal : QTF-SCALE / {proposal.source_snapshot_id}")
+    typer.echo(f"Saved    : {output}")
+    typer.echo(
+        f"Gross    : QTF={proposal.original_gross_exposure:.2%} "
+        f"matched={proposal.matched_gross_exposure:.2%} scale={proposal.scale_factor:.4f}"
+    )
+    for row in proposal.positions:
+        typer.echo(f"  #{row.rank:<2d} {row.symbol:6} target={row.target_weight:.2%}")
+    typer.echo("RESEARCH ONLY: all QTF positions are scaled by the same factor; critic ranking is not used.")
+
+
+@app.command("qtf-scaled-shadow-cycle")
+def qtf_scaled_shadow_cycle_command(
+    snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    qtf_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    qtfc_proposal_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    name: str = typer.Option("qtf_scaled_v1", "--name"),
+    initial_cash: float = typer.Option(100_000.0, "--initial-cash", min=1.0),
+    benchmark: str = typer.Option("SPY", "--benchmark"),
+    slippage_bps: float = typer.Option(2.0, "--slippage-bps", min=0.0),
+    fee_bps: float = typer.Option(0.0, "--fee-bps", min=0.0),
+    min_trade_notional: float = typer.Option(1.0, "--min-trade-notional", min=0.0),
+) -> None:
+    """Run the exposure-matched QTF control through the same local ShadowBroker."""
+    settings = load_settings()
+    payload = load_snapshot(snapshot_path)
+    qtf = _load_qtf_proposal(qtf_proposal_path)
+    qtfc = _load_qtfc_proposal(qtfc_proposal_path)
+    try:
+        if str(qtf.source_snapshot_id) != str(payload.get("snapshot_id")):
+            raise ValueError("Snapshot and QTF proposal IDs do not match.")
+        proposal = build_exposure_matched_proposal(
+            qtf,
+            qtfc,
+            source_qtf_artifact_hash=file_sha256(qtf_proposal_path),
+            source_qtfc_artifact_hash=file_sha256(qtfc_proposal_path),
+        )
+        features = build_feature_artifact(payload, source_path=str(snapshot_path.resolve()))
+        prices, price_diagnostics = extract_quote_marks(payload, features)
+        entry, fills, report = process_shadow_cycle(
+            ShadowStore(settings.shadow_dir, name),
+            proposal,
+            prices,
+            observed_at=_snapshot_time(payload),
+            initial_cash=initial_cash,
+            benchmark_symbol=benchmark,
+            slippage_bps=slippage_bps,
+            fee_bps=fee_bps,
+            min_trade_notional=min_trade_notional,
+        )
+    except (ValueError, ShadowTradingError) as exc:
+        typer.echo(f"QTF-SCALE shadow cycle failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    save_json_model(proposal, settings.proposal_dir / f"{proposal.source_snapshot_id}.qtf-scaled.json")
+    typer.echo(f"Shadow   : {name} (QTF-SCALE)")
+    typer.echo(f"Snapshot : {entry.source_snapshot_id}")
+    typer.echo(f"NAV      : ${entry.post_trade_nav:,.2f}")
+    typer.echo(f"Gross    : {entry.gross_exposure:.2%}")
+    typer.echo(f"Turnover : {entry.turnover:.2%} (one-way {entry.one_way_turnover:.2%})")
+    typer.echo(f"Fills    : {len(fills)}")
+    for diagnostic in price_diagnostics + proposal.diagnostics + entry.diagnostics:
+        typer.echo(f"  ! {diagnostic}")
+    if report.total_return is not None:
+        typer.echo(f"Return   : {report.total_return:+.2%}")
+    typer.echo("SHADOW ONLY: this arm matches QTFC gross exposure without critic cross-sectional information.")
+
+
+@app.command("research-cycle")
+def research_cycle_command(
+    manifest_path: Path = typer.Option(
+        Path("config/experiment.primary_v1.yaml"),
+        "--manifest",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+    ),
+    snapshot_path: Path | None = typer.Option(
+        None,
+        "--snapshot",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Reuse one frozen snapshot. Omit to capture a new read-only Robinhood snapshot from the manifest universe.",
+    ),
+    force_llm: bool = typer.Option(False, "--force-llm", help="Intentionally replace frozen F/T/C artifacts."),
+) -> None:
+    """Run or safely resume one six-arm primary forward-research cycle."""
+    settings = load_settings()
+    try:
+        cycle, output = run_research_cycle(
+            settings,
+            manifest_path,
+            snapshot_path=snapshot_path,
+            force_llm=force_llm,
+        )
+    except (ValueError, RuntimeError, ShadowTradingError) as exc:
+        typer.echo(f"Research cycle failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    coverage = cycle.universe_coverage
+    typer.echo(f"Experiment: {cycle.experiment_id}")
+    typer.echo(f"Manifest  : {cycle.manifest_hash}")
+    typer.echo(f"Snapshot  : {cycle.source_snapshot_id}")
+    typer.echo(f"Saved     : {output}")
+    typer.echo(
+        f"Universe  : requested={len(coverage.requested)} observed={len(coverage.observed_features)} "
+        f"eligible={len(coverage.quant_eligible)} candidates={len(coverage.candidates)}"
+    )
+    if coverage.excluded:
+        typer.echo("Exclusions:")
+        for symbol, reasons in coverage.excluded.items():
+            typer.echo(f"  {symbol:6} {', '.join(reasons)}")
+    typer.echo("Shadow arms:")
+    for arm in cycle.shadow_arms:
+        typer.echo(f"  ✓ {arm}")
+    for item in cycle.diagnostics:
+        typer.echo(f"  ! {item}")
+    typer.echo("SHADOW ONLY: v0.8 research-cycle has no Robinhood write path.")
+
+
+@app.command("label-outcomes")
+def label_outcomes_command(
+    source_snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    future_snapshot_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    manifest_path: Path = typer.Option(
+        Path("config/experiment.primary_v1.yaml"),
+        "--manifest",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+    ),
+) -> None:
+    """Create immutable forward-return/MAE/MFE labels after future bars actually exist."""
+    settings = load_settings()
+    manifest = load_manifest(manifest_path)
+    source = load_snapshot(source_snapshot_path)
+    future = load_snapshot(future_snapshot_path)
+    try:
+        artifact = build_forward_outcomes(
+            source,
+            future,
+            horizons=manifest.outcomes.horizons,
+            symbols=manifest.universe,
+        )
+    except ValueError as exc:
+        typer.echo(f"Outcome labeling failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    output = settings.outcome_dir / f"{artifact.source_snapshot_id}__{artifact.future_snapshot_id}.json"
+    save_json_model(artifact, output)
+    typer.echo(f"Outcomes : {artifact.source_snapshot_id} -> {artifact.future_snapshot_id}")
+    typer.echo(f"Saved    : {output}")
+    typer.echo(f"Symbols  : {len(artifact.outcomes)}")
+    for horizon in artifact.horizons_requested:
+        mature = sum(horizon in row.horizons for row in artifact.outcomes.values())
+        typer.echo(f"  {horizon:2d}D mature={mature}")
+    for item in artifact.diagnostics:
+        typer.echo(f"  ! {item}")
+
+
+@app.command("research-eval")
+def research_eval_command(
+    cycle_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    outcome_path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+) -> None:
+    """Evaluate Q/F/T/QF/QT/QTF rank IC and Critic downside calibration for one frozen decision."""
+    settings = load_settings()
+    cycle = ResearchCycleArtifact.model_validate_json(cycle_path.read_text(encoding="utf-8"))
+    for name, path_str in cycle.artifact_paths.items():
+        path = Path(path_str)
+        if not path.exists():
+            typer.echo(f"Missing cycle artifact {name}: {path}", err=True)
+            raise typer.Exit(code=2)
+        expected = cycle.artifact_hashes.get(name)
+        if expected and file_sha256(path) != expected:
+            typer.echo(f"Artifact hash mismatch for {name}; refusing post-hoc mutation.", err=True)
+            raise typer.Exit(code=2)
+    try:
+        baseline = BaselineProposal.model_validate_json(
+            Path(cycle.artifact_paths["baseline"]).read_text(encoding="utf-8")
+        )
+        fundamental = _load_fundamental_artifact(Path(cycle.artifact_paths["fundamental"]))
+        technical = _load_technical_artifact(Path(cycle.artifact_paths["technical"]))
+        qf = FundamentalAugmentedProposal.model_validate_json(Path(cycle.artifact_paths["qf"]).read_text(encoding="utf-8"))
+        qt = TechnicalAugmentedProposal.model_validate_json(Path(cycle.artifact_paths["qt"]).read_text(encoding="utf-8"))
+        qtf = _load_qtf_proposal(Path(cycle.artifact_paths["qtf"]))
+        critic = _load_critic_artifact(Path(cycle.artifact_paths["critic"]))
+        outcomes = ForwardOutcomeArtifact.model_validate_json(outcome_path.read_text(encoding="utf-8"))
+        report = build_research_evaluation(baseline, fundamental, technical, qf, qt, qtf, critic, outcomes)
+    except ValueError as exc:
+        typer.echo(f"Research evaluation failed closed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    output = settings.research_report_dir / f"{cycle.source_snapshot_id}__{outcomes.future_snapshot_id}.research.json"
+    save_json_model(report, output)
+    typer.echo(f"Research eval: {report.source_snapshot_id} -> {report.future_snapshot_id}")
+    typer.echo(f"Saved        : {output}")
+    typer.echo("Rank IC:")
+    for row in report.factor_ic:
+        vals = [row.q_ic, row.f_ic, row.t_ic, row.qf_ic, row.qt_ic, row.qtf_ic]
+        fmt = ["N/A" if value is None else f"{value:+.3f}" for value in vals]
+        typer.echo(
+            f"  {row.horizon_bars:2d}D n={row.observations:2d} "
+            f"Q={fmt[0]} F={fmt[1]} T={fmt[2]} QF={fmt[3]} QT={fmt[4]} QTF={fmt[5]}"
+        )
+    typer.echo("Critic calibration:")
+    for row in report.critic_calibration:
+        ret = "N/A" if row.risk_vs_negative_return_spearman is None else f"{row.risk_vs_negative_return_spearman:+.3f}"
+        mae = "N/A" if row.risk_vs_downside_excursion_spearman is None else f"{row.risk_vs_downside_excursion_spearman:+.3f}"
+        typer.echo(f"  {row.horizon_bars:2d}D n={row.observations:2d} risk~(-return)={ret} risk~downside={mae}")
+    for item in report.diagnostics:
+        typer.echo(f"  ! {item}")
+
+
+@app.command("shadow-inference")
+def shadow_inference_command(
+    left: str = typer.Option("qtf_scaled_v1", "--left"),
+    right: str = typer.Option("qtfc_v1", "--right"),
+    manifest_path: Path = typer.Option(
+        Path("config/experiment.primary_v1.yaml"),
+        "--manifest",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+    ),
+) -> None:
+    """Estimate paired active-return effects with Newey-West and moving-block bootstrap intervals."""
+    settings = load_settings()
+    manifest = load_manifest(manifest_path)
+    try:
+        left_entries = ShadowStore(settings.shadow_dir, left).load_ledger()
+        right_entries = ShadowStore(settings.shadow_dir, right).load_ledger()
+        report = infer_paired_shadow_effect(
+            left,
+            left_entries,
+            right,
+            right_entries,
+            hac_lags=manifest.statistics.hac_lags,
+            bootstrap_block_length=manifest.statistics.bootstrap_block_length,
+            bootstrap_resamples=manifest.statistics.bootstrap_resamples,
+            bootstrap_seed=manifest.statistics.bootstrap_seed,
+        )
+    except ShadowTradingError as exc:
+        typer.echo(f"Shadow inference failed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    output = settings.research_report_dir / f"paired.{left}__{right}.json"
+    save_json_model(report, output)
+    typer.echo(f"Inference : {left} -> {right}")
+    typer.echo(f"Paired n  : {report.observations_used}")
+    if report.mean_period_return_delta is not None:
+        typer.echo(f"Mean Δ    : {report.mean_period_return_delta:+.5%}")
+    if report.hac_ci95_low is not None:
+        typer.echo(f"HAC 95% CI: [{report.hac_ci95_low:+.5%}, {report.hac_ci95_high:+.5%}]")
+    if report.bootstrap_ci95_low is not None:
+        typer.echo(
+            f"Block bootstrap 95% CI: [{report.bootstrap_ci95_low:+.5%}, "
+            f"{report.bootstrap_ci95_high:+.5%}]"
+        )
+    if report.right_win_rate is not None:
+        typer.echo(f"Win rate  : {report.right_win_rate:.1%}")
+    typer.echo(f"Saved     : {output}")
+    for item in report.diagnostics:
+        typer.echo(f"  ! {item}")
 
 
 @app.command("shadow-cycle")
@@ -1281,14 +1590,14 @@ def shadow_compare_command(
 
 @app.command("shadow-matrix")
 def shadow_matrix_command(
-    arms: str = typer.Option("momentum_v1,qf_v1,qt_v1,qtf_v1,qtfc_v1", "--arms"),
+    arms: str = typer.Option("momentum_v1,qf_v1,qt_v1,qtf_v1,qtf_scaled_v1,qtfc_v1", "--arms"),
     allow_unpaired: bool = typer.Option(
         False,
         "--allow-unpaired",
         help="Restrict to the all-arm snapshot intersection instead of failing on missing arm observations.",
     ),
 ) -> None:
-    """Compare Q/QF/QT/QTF/QTFC on the exact intersection of frozen snapshot IDs."""
+    """Compare Q/QF/QT/QTF/QTF-SCALE/QTFC on exact paired frozen snapshot IDs."""
     settings = load_settings()
     names = [item.strip() for item in arms.split(",") if item.strip()]
     if len(names) < 2:

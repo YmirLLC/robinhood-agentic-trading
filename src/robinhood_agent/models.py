@@ -473,6 +473,26 @@ class CriticAugmentedProposal(BaseModel):
     diagnostics: list[str] = Field(default_factory=list)
 
 
+class ExposureMatchedProposal(BaseModel):
+    """Deterministic exposure-matched QTF control with no critic cross-sectional information."""
+
+    schema_version: Literal["0.8-qtf-scaled"] = "0.8-qtf-scaled"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    source_qtf_schema: str
+    source_qtfc_schema: str
+    source_qtf_artifact_hash: str | None = None
+    source_qtfc_artifact_hash: str | None = None
+    generated_at: datetime
+    original_gross_exposure: float
+    matched_gross_exposure: float
+    scale_factor: float = Field(ge=0.0, le=1.0)
+    gross_exposure: float
+    cash_weight: float
+    positions: list[BaselinePosition] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class QuoteMark(BaseModel):
     symbol: str
     as_of: datetime | None = None
