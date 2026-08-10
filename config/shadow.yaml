@@ -1,0 +1,8 @@
+mode: shadow
+execution:
+  enabled: false
+  allow_order_tools: false
+risk:
+  options_enabled: false
+  leverage_enabled: false
+  shorts_enabled: false
