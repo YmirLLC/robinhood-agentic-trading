@@ -125,3 +125,45 @@ def test_missing_price_for_existing_or_benchmark_symbol_fails_closed(tmp_path):
             fee_bps=0.0,
             min_trade_notional=1.0,
         )
+
+
+def test_shadow_accepts_qf_research_proposal(tmp_path):
+    from robinhood_agent.models import FundamentalAugmentedProposal
+
+    snapshot_id = uuid4()
+    proposal = FundamentalAugmentedProposal(
+        source_snapshot_id=snapshot_id,
+        source_feature_schema="0.3-features",
+        source_agent_schema="0.5-fundamental-agent",
+        generated_at=datetime.now(timezone.utc),
+        score_formula="QF test",
+        prompt_version="test",
+        prompt_hash="abc",
+        provider="fake",
+        model="fake",
+        llm_input_tokens=10,
+        llm_output_tokens=5,
+        candidate_k=2,
+        top_k=1,
+        fundamental_weight=0.3,
+        requested_gross_exposure=0.25,
+        max_position_weight=0.25,
+        gross_exposure=0.25,
+        cash_weight=0.75,
+        positions=[BaselinePosition(symbol="AAPL", target_weight=0.25, rank=1, score=1.2)],
+    )
+    store = ShadowStore(tmp_path, "qf_v1")
+    entry, fills, report = process_shadow_cycle(
+        store,
+        proposal,
+        _prices(200.0, 600.0),
+        observed_at=datetime(2026, 8, 10, 20, tzinfo=timezone.utc),
+        initial_cash=100_000.0,
+        benchmark_symbol="SPY",
+        slippage_bps=0.0,
+        fee_bps=0.0,
+        min_trade_notional=1.0,
+    )
+    assert entry.fill_count == 1
+    assert fills[0].symbol == "AAPL"
+    assert report.entries == 1

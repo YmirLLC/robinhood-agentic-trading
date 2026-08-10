@@ -16,3 +16,6 @@ data/shadow/**
 !data/shadow/.gitkeep
 data/normalized/*.json
 !data/normalized/.gitkeep
+
+data/agents/**/*.json
+!data/agents/**/.gitkeep

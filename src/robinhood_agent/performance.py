@@ -4,7 +4,7 @@ import math
 import statistics
 from datetime import datetime
 
-from .models import PerformanceReport, ShadowLedgerEntry
+from .models import PerformanceReport, ShadowComparisonReport, ShadowLedgerEntry
 
 
 def _max_drawdown(values: list[float]) -> float | None:
@@ -101,5 +101,70 @@ def build_performance_report(
         total_spread_cost=sum(entry.spread_cost for entry in ordered),
         total_slippage_cost=sum(entry.slippage_cost for entry in ordered),
         total_fees=sum(entry.fees for entry in ordered),
+        diagnostics=diagnostics,
+    )
+
+
+def compare_shadow_ledgers(
+    left_name: str,
+    left_entries: list[ShadowLedgerEntry],
+    right_name: str,
+    right_entries: list[ShadowLedgerEntry],
+) -> ShadowComparisonReport:
+    left_report = build_performance_report(left_name, left_entries)
+    right_report = build_performance_report(right_name, right_entries)
+    diagnostics: list[str] = []
+
+    left_by_id = {entry.source_snapshot_id: entry for entry in left_entries}
+    right_by_id = {entry.source_snapshot_id: entry for entry in right_entries}
+    common_ids = sorted(
+        set(left_by_id) & set(right_by_id),
+        key=lambda sid: left_by_id[sid].observed_at,
+    )
+    if len(common_ids) != len(left_entries) or len(common_ids) != len(right_entries):
+        diagnostics.append(
+            "Ledgers are not perfectly paired; paired-return statistics use only common snapshot IDs."
+        )
+
+    paired_deltas: list[float] = []
+    right_wins = 0
+    for snapshot_id in common_ids:
+        left = left_by_id[snapshot_id]
+        right = right_by_id[snapshot_id]
+        if left.observed_at != right.observed_at:
+            diagnostics.append(f"Observation timestamp differs for snapshot {snapshot_id}.")
+        if left.benchmark_symbol != right.benchmark_symbol:
+            diagnostics.append(f"Benchmark differs for snapshot {snapshot_id}.")
+        if left.portfolio_period_return is None or right.portfolio_period_return is None:
+            continue
+        delta = right.portfolio_period_return - left.portfolio_period_return
+        paired_deltas.append(delta)
+        if delta > 0:
+            right_wins += 1
+
+    def delta_or_none(right_value, left_value):
+        if right_value is None or left_value is None:
+            return None
+        return right_value - left_value
+
+    return ShadowComparisonReport(
+        left_name=left_name,
+        right_name=right_name,
+        common_snapshots=len(common_ids),
+        left_entries=len(left_entries),
+        right_entries=len(right_entries),
+        left_total_return=left_report.total_return,
+        right_total_return=right_report.total_return,
+        delta_total_return=delta_or_none(right_report.total_return, left_report.total_return),
+        left_sharpe=left_report.sharpe,
+        right_sharpe=right_report.sharpe,
+        delta_sharpe=delta_or_none(right_report.sharpe, left_report.sharpe),
+        left_max_drawdown=left_report.max_drawdown,
+        right_max_drawdown=right_report.max_drawdown,
+        delta_max_drawdown=delta_or_none(right_report.max_drawdown, left_report.max_drawdown),
+        mean_paired_period_return_delta=(
+            statistics.fmean(paired_deltas) if paired_deltas else None
+        ),
+        right_period_win_rate=(right_wins / len(paired_deltas) if paired_deltas else None),
         diagnostics=diagnostics,
     )

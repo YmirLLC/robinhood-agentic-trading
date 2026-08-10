@@ -17,6 +17,9 @@ class Settings:
     oauth_store: Path
     data_dir: Path
     account_number: str | None
+    llm_provider: str
+    llm_model: str
+    llm_reasoning_effort: str
 
     @property
     def snapshot_dir(self) -> Path:
@@ -38,6 +41,14 @@ class Settings:
     def shadow_dir(self) -> Path:
         return self.data_dir / "shadow"
 
+    @property
+    def agent_dir(self) -> Path:
+        return self.data_dir / "agents"
+
+    @property
+    def fundamental_agent_dir(self) -> Path:
+        return self.agent_dir / "fundamental"
+
 
 def load_settings() -> Settings:
     data_dir = Path(os.getenv("TRADING_AGENT_DATA_DIR", "./data")).expanduser().resolve()
@@ -57,4 +68,7 @@ def load_settings() -> Settings:
         oauth_store=oauth_store,
         data_dir=data_dir,
         account_number=(os.getenv("TRADING_AGENT_ACCOUNT_NUMBER") or None),
+        llm_provider=os.getenv("TRADING_AGENT_LLM_PROVIDER", "openai"),
+        llm_model=os.getenv("TRADING_AGENT_LLM_MODEL", "gpt-5.6-terra"),
+        llm_reasoning_effort=os.getenv("TRADING_AGENT_LLM_REASONING", "low"),
     )

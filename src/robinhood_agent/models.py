@@ -187,6 +187,86 @@ class BaselineProposal(BaseModel):
     positions: list[BaselinePosition] = Field(default_factory=list)
 
 
+class FundamentalAssessment(BaseModel):
+    """Structured, blinded LLM assessment of frozen fundamental evidence only."""
+
+    growth_score: float = Field(ge=0.0, le=1.0)
+    profitability_score: float = Field(ge=0.0, le=1.0)
+    valuation_score: float = Field(ge=0.0, le=1.0)
+    earnings_score: float = Field(ge=0.0, le=1.0)
+    trend_score: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    data_sufficiency: Literal["low", "medium", "high"]
+    positive_evidence: list[str] = Field(max_length=5)
+    negative_evidence: list[str] = Field(max_length=5)
+    missing_evidence: list[str] = Field(max_length=5)
+    summary: str = Field(max_length=600)
+
+
+class FundamentalAgentObservation(BaseModel):
+    symbol: str
+    status: Literal["ok", "missing_data", "error"]
+    blinded_input_hash: str
+    blinded_input: dict[str, Any] = Field(default_factory=dict)
+    assessment: FundamentalAssessment | None = None
+    response_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    error: str | None = None
+
+
+class FundamentalAgentArtifact(BaseModel):
+    schema_version: Literal["0.5-fundamental-agent"] = "0.5-fundamental-agent"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    generated_at: datetime
+    provider: str
+    model: str
+    reasoning_effort: str
+    prompt_version: str
+    prompt_hash: str
+    candidate_k: int
+    candidate_symbols: list[str] = Field(default_factory=list)
+    observations: list[FundamentalAgentObservation] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class QFScore(BaseModel):
+    symbol: str
+    quant_score: float
+    fundamental_score: float
+    fundamental_confidence: float
+    z_quant_score: float
+    z_fundamental_score: float
+    combined_score: float
+
+
+class FundamentalAugmentedProposal(BaseModel):
+    schema_version: Literal["0.5-qf"] = "0.5-qf"
+    execution_intent: Literal["research_only"] = "research_only"
+    source_snapshot_id: UUID
+    source_feature_schema: str
+    source_agent_schema: str
+    generated_at: datetime
+    score_formula: str
+    prompt_version: str
+    prompt_hash: str
+    provider: str
+    model: str
+    llm_input_tokens: int
+    llm_output_tokens: int
+    candidate_k: int
+    top_k: int
+    fundamental_weight: float
+    requested_gross_exposure: float
+    max_position_weight: float
+    gross_exposure: float
+    cash_weight: float
+    scores: list[QFScore] = Field(default_factory=list)
+    positions: list[BaselinePosition] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class QuoteMark(BaseModel):
     symbol: str
     as_of: datetime | None = None
@@ -268,6 +348,27 @@ class ShadowLedgerEntry(BaseModel):
     benchmark_price: float | None = None
     benchmark_nav: float | None = None
     benchmark_period_return: float | None = None
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class ShadowComparisonReport(BaseModel):
+    schema_version: Literal["0.5-shadow-comparison"] = "0.5-shadow-comparison"
+    left_name: str
+    right_name: str
+    common_snapshots: int
+    left_entries: int
+    right_entries: int
+    left_total_return: float | None = None
+    right_total_return: float | None = None
+    delta_total_return: float | None = None
+    left_sharpe: float | None = None
+    right_sharpe: float | None = None
+    delta_sharpe: float | None = None
+    left_max_drawdown: float | None = None
+    right_max_drawdown: float | None = None
+    delta_max_drawdown: float | None = None
+    mean_paired_period_return_delta: float | None = None
+    right_period_win_rate: float | None = None
     diagnostics: list[str] = Field(default_factory=list)
 
 

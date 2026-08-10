@@ -1,6 +1,6 @@
 [project]
 name = "robinhood-agentic-trading"
-version = "0.4.0"
+version = "0.5.0"
 description = "Research-grade, read-first infrastructure for Robinhood Agentic Trading via MCP."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -11,6 +11,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+llm = [
+  "openai>=2.31,<3",
+]
 dev = [
   "pytest>=8,<9",
   "pytest-asyncio>=0.24,<1",
