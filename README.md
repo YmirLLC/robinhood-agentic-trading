@@ -1,23 +1,23 @@
 # Robinhood Agentic Trading
 
-Research-grade, **read-first** infrastructure for Robinhood Agentic Trading through the official Trading MCP endpoint.
+Research-grade, **read-first** infrastructure for Robinhood Agentic Trading through Robinhood's official Trading MCP endpoint.
 
-The project is intentionally staged: data provenance and deterministic safety boundaries come before agent reasoning, and agent reasoning comes before execution.
+The project is intentionally staged: frozen data and reproducible quant baselines come before LLM reasoning, and LLM reasoning comes before execution.
 
-## Current milestone — v0.2 account-scoped data plane
+## Current milestone — v0.3 deterministic quant baseline
 
-v0.2 can:
+v0.3 keeps every v0.2 read-only safety boundary and adds a local, replayable quant pipeline:
 
-- authenticate to Robinhood Trading MCP with OAuth/PKCE;
-- introspect the live MCP tool catalog at runtime;
-- keep all mutation/order tools outside the local read-only allowlist;
-- resolve the single active `agentic_allowed=true` account, or require an explicit configured account if there is more than one;
-- capture `get_portfolio`, `get_equity_positions`, and `get_equity_orders` with the resolved account number;
-- optionally enrich up to 20 explicit equity symbols with quotes, daily split-adjusted OHLCV, fundamentals, quarterly financials, earnings, and account-specific tradability;
-- persist immutable JSON snapshots with brokerage account identifiers redacted;
-- avoid Robinhood's noisy HTTP 400 on the optional MCP remote session-termination request.
+```text
+Robinhood MCP
+  -> immutable v0.2 snapshot
+     -> local OHLCV parser
+        -> deterministic features
+           -> cross-sectional momentum score
+              -> RESEARCH-ONLY target portfolio proposal
+```
 
-**Execution is still disabled.** `review_*`, `place_*`, `cancel_*`, watchlist mutations, scanner mutations, and option exercise are not callable through the v0.2 read-only wrapper.
+There is still **no execution path**. The baseline proposal is deliberately marked `execution_intent="research_only"` and cannot place or review orders.
 
 ## Setup
 
@@ -26,47 +26,15 @@ uv sync --extra dev
 uv run trading-agent doctor
 ```
 
-Inspect the live MCP capabilities:
+Inspect Robinhood's live MCP catalog:
 
 ```bash
 uv run trading-agent tools
 ```
 
-List accounts safely (terminal output masks account numbers):
+## Step 1 — capture an enriched frozen snapshot
 
-```bash
-uv run trading-agent accounts
-```
-
-If exactly one active account is available to this agent (`agentic_allowed=true`), it is selected automatically. If more than one is available, set the account explicitly **only in your local environment**:
-
-```bash
-export TRADING_AGENT_ACCOUNT_NUMBER='<full-local-account-number>'
-```
-
-Never commit the value.
-
-## Capture account state
-
-```bash
-uv run trading-agent snapshot
-```
-
-Expected account-scoped calls:
-
-```text
-get_accounts
-  -> choose exactly one active agentic_allowed account
-     -> get_portfolio(account_number=...)
-     -> get_equity_positions(account_number=...)
-     -> get_equity_orders(account_number=...)
-get_watchlists
-get_scans
-```
-
-The full account number is used only in memory for MCP calls. Before the JSON artifact is written, `account_number`, `rhs_account_number`, and `rhc_account_number` fields are recursively masked.
-
-## Capture a small market-data slice
+Use at least ~90 calendar days so 60 trading-day features normally have enough observations; 180 days is a comfortable integration-test window.
 
 ```bash
 uv run trading-agent snapshot \
@@ -74,67 +42,147 @@ uv run trading-agent snapshot \
   --history-days 180
 ```
 
-For explicit symbols, v0.2 additionally captures:
+The snapshot captures daily regular-hours, split-adjusted OHLCV together with account state and other read-only market data. Brokerage account identifiers are redacted before persistence.
 
-```text
-get_equity_quotes
-get_equity_fundamentals
-get_equity_historicals
-get_financials
-get_earnings_results
-get_equity_tradability
+## Step 2 — compute deterministic features
+
+```bash
+uv run trading-agent features \
+  data/snapshots/<snapshot>.json
 ```
 
-Calls are batched to respect the live MCP schema limits observed for each endpoint. OHLCV defaults to daily, regular-hours, split-adjusted bars. This is the raw research data plane; feature computation will be local and deterministic in the next milestone.
+Output:
 
-## Why not use Robinhood's technical-indicator tool yet?
+```text
+data/features/<snapshot_id>.features.json
+```
 
-The system should be able to reproduce every feature from the frozen OHLCV snapshot. v0.2 therefore stores raw bars and will compute momentum, volatility, moving averages, RSI, etc. locally in the next commit. Robinhood's indicator endpoint remains read-allowed for validation and future cross-checks, but it is not the source of truth for quant features.
+For each symbol v0.3 computes locally from frozen OHLCV:
+
+- `return_5d`
+- `return_20d`
+- `return_60d`
+- annualized `realized_vol_20d`
+- `sma_20`
+- `sma_50`
+- Wilder `rsi_14`
+- `volume_zscore_20d`
+
+Bars marked `interpolated=true` are excluded rather than treated as new market information.
+
+### Exact feature definitions
+
+```text
+return_N              = close_t / close_(t-N) - 1
+realized_vol_20d      = stdev(log daily returns, last 20) * sqrt(252)
+sma_N                 = arithmetic mean(last N closes)
+rsi_14                = Wilder-smoothed RSI
+volume_zscore_20d     = (latest volume - mean(previous 20 volumes)) /
+                        stdev(previous 20 volumes)
+```
+
+All windows are measured in parsed trading bars, not calendar days.
+
+## Step 3 — generate the deterministic control strategy
+
+```bash
+uv run trading-agent baseline \
+  data/snapshots/<snapshot>.json \
+  --top-k 5 \
+  --gross-exposure 0.25 \
+  --max-position-weight 0.05
+```
+
+The cross-sectional score is fixed in v0.3:
+
+```text
+score = 0.50 * z(return_20d)
+      + 0.30 * z(return_60d)
+      - 0.20 * z(realized_vol_20d)
+```
+
+The symbols are ranked by score with ticker as the deterministic tie-breaker. The top `K` receive equal target weights subject to `max_position_weight`. If the cap prevents reaching the requested gross exposure, the unused allocation remains cash.
+
+Example with `top_k=5`, `gross_exposure=25%`, `max_position_weight=5%`:
+
+```text
+rank 1  5%
+rank 2  5%
+rank 3  5%
+rank 4  5%
+rank 5  5%
+cash   75%
+```
+
+The output is stored at:
+
+```text
+data/proposals/<snapshot_id>.momentum.json
+```
+
+It is a **research artifact, not an order intent**.
+
+## Why the parser is intentionally tolerant
+
+The live v0.2 tool catalog gave us Robinhood's current input schemas, but we have not yet frozen all successful market-data output payload shapes. v0.3 therefore recognizes several conservative OHLCV container/key aliases while refusing to invent missing prices or timestamps. Unknown fields stay in the raw snapshot; invalid bars are skipped and reported in diagnostics.
+
+Once a real enriched v0.3 snapshot is available, we can tighten the parser around the observed payload instead of guessing Robinhood internals.
 
 ## Safety invariants
 
-1. No order mutation tool is in `READ_ONLY_ALLOWLIST`.
-2. An explicitly configured account must be `agentic_allowed=true` and active.
-3. Multiple eligible Agentic accounts cause a hard selection error unless configured explicitly.
-4. Snapshot failures are fail-soft per read observation; execution does not exist.
-5. Persistent snapshots redact brokerage account identifiers.
-6. OAuth credentials are stored outside the repository.
-7. `data/snapshots/*.json` is gitignored.
+1. `READ_ONLY_ALLOWLIST` still excludes all order/watchlist/scanner mutation tools.
+2. No v0.3 feature or baseline function imports the MCP execution layer.
+3. Baseline output has `execution_intent="research_only"`.
+4. Missing or invalid OHLCV cannot be fabricated.
+5. Interpolated bars are excluded.
+6. A cross-sectional baseline requires at least two fully eligible symbols.
+7. Account identifiers remain redacted in persisted snapshots.
+8. `data/snapshots`, `data/features`, and `data/proposals` JSON artifacts are gitignored.
 
 ## Repository layout
 
 ```text
 src/robinhood_agent/
-├── account.py       # account parsing + deterministic Agentic account selection
+├── account.py
 ├── cli.py
 ├── config.py
-├── market.py        # symbol normalization/batching/time-window helpers
+├── market.py
 ├── mcp_client.py
 ├── models.py
 ├── oauth_store.py
 ├── permissions.py
-├── redaction.py     # persistence boundary for broker identifiers
-└── snapshot.py      # one-session account + market-data capture
+├── quant.py          # v0.3 parser, features, baseline, artifact IO
+├── redaction.py
+└── snapshot.py
 ```
 
-## Next milestone
+## Research role of this baseline
 
-The next commit should consume a **real v0.2 enriched snapshot** and add normalized, deterministic feature computation:
+This is the control arm for later Agentic Trading experiments:
 
 ```text
-raw OHLCV
-  -> return_5d / return_20d / return_60d
-  -> realized_vol_20d
-  -> SMA20 / SMA50
-  -> RSI14
-  -> volume_zscore
-
-fundamentals + financials + earnings
-  -> point-in-time fundamental feature table
-
-all features
-  -> MarketSnapshot / EquityFeatures
-  -> deterministic momentum baseline
+Q      deterministic quant baseline          <- v0.3
+QF     + fundamental LLM
+QT     + technical/reasoning LLM
+QTF    + combined evidence
+QTFC   + adversarial critic
+QTFCM  + validated memory
 ```
 
-No LLM is required for that milestone. We first establish a trustworthy quant baseline against which later agents can be ablated.
+All future strategies should consume the same frozen snapshot and be evaluated under the same portfolio/risk/execution assumptions. That is what lets us attribute any improvement to the agentic layer rather than data timing or broker-side differences.
+
+## Next milestone — v0.4
+
+After running v0.3 on a real enriched snapshot, the next commit should use the observed Robinhood output payload to add:
+
+```text
+PortfolioState / PositionState normalization
+quote + fundamental + earnings normalization
+universe eligibility rules
+point-in-time feature completeness checks
+portfolio/risk state
+shadow fill + NAV accounting
+benchmark/evaluation ledger
+```
+
+Only after the deterministic shadow portfolio and evaluator are reliable should an LLM agent enter the graph.

@@ -22,6 +22,14 @@ class Settings:
     def snapshot_dir(self) -> Path:
         return self.data_dir / "snapshots"
 
+    @property
+    def feature_dir(self) -> Path:
+        return self.data_dir / "features"
+
+    @property
+    def proposal_dir(self) -> Path:
+        return self.data_dir / "proposals"
+
 
 def load_settings() -> Settings:
     data_dir = Path(os.getenv("TRADING_AGENT_DATA_DIR", "./data")).expanduser().resolve()

@@ -10,3 +10,23 @@ snapshot:
 market_data:
   bounds: regular
   adjustment_type: split
+
+features:
+  source: frozen_daily_ohlcv
+  returns: [5, 20, 60]
+  realized_volatility_window: 20
+  annualization_days: 252
+  sma: [20, 50]
+  rsi_period: 14
+  volume_zscore_window: 20
+  exclude_interpolated_bars: true
+baseline:
+  name: cross_sectional_momentum_v1
+  score:
+    return_20d_z: 0.50
+    return_60d_z: 0.30
+    realized_vol_20d_z: -0.20
+  top_k: 5
+  target_gross_exposure: 0.25
+  max_position_weight: 0.05
+  execution_intent: research_only

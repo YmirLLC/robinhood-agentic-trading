@@ -8,3 +8,7 @@ __pycache__/
 
 data/snapshots/*.json
 !data/snapshots/.gitkeep
+data/features/*.json
+!data/features/.gitkeep
+data/proposals/*.json
+!data/proposals/.gitkeep
