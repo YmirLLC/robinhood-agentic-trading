@@ -25,3 +25,4 @@ data/cycles/**/*.json
 !data/cycles/**/.gitkeep
 data/research_reports/*.json
 !data/research_reports/.gitkeep
+logs/
